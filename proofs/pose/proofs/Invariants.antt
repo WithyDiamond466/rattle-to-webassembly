@@ -1,0 +1,131 @@
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.pose.crate.given use
+    plain-all-given, plain-matrix-given, plain-mul-given, plain-put-given, simd-all-given
+from Rattle.pose.specs.Plan use Arrays, Env, eval
+from Rattle.pose.specs.Source use
+    Given, Held, Holds, Is, bodies, covered, in_bone, in_skin, multiplied, posed, solved, stored
+from RattleIeee.Float use Float
+from native.List use get_elem?
+from std.Option use some
+from std.Path use ◌≡◌
+use Rattle.pose.specs.Pose as Pose
+
+-- What each loop of `plain` has done so far. The measures are the number of turns left.
+
+abbrev pub plain-matrix {𝓁} : plain-matrix-given {𝓁, _}
+plain-matrix = record {
+  loop-i = λ now.
+      (x : ℕ → Float) → Holds now.from.now x → (j : ℕ) → j < now.i → get_elem? now.m j ≡ some (x (now.at + j));
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub plain-put {𝓁} : plain-put-given {𝓁, _}
+plain-put = record {
+  loop-i = λ now.
+      (now.i ≤ 16) × ((f x : ℕ → Float) → Is now.m.now f → Holds now.args.to.old x → Holds now.to.old (stored now.i now.at f x));
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub plain-mul {𝓁} : plain-mul-given {𝓁, _}
+plain-mul = record {
+  loop-c = λ now.
+      (f g : ℕ → Float) → Is now.a.now f → Is now.b.now g → (n : ℕ) → n < now.c * 4
+      → get_elem? now.o n ≡ some (multiplied f g n);
+  loop-c-measure = λ now. 4 - now.c;
+  loop-r = λ now.
+      (f g : ℕ → Float) → Is now.a.now f → Is now.b.now g → (n : ℕ) → n < now.c * 4 + now.r
+      → get_elem? now.o n ≡ some (multiplied f g n);
+  loop-r-measure = λ now. 4 - now.r;
+}
+
+abbrev pub plain-all {𝓁} : plain-all-given {𝓁, _}
+plain-all = record {
+  loop-e = λ now.
+      (now.e ≤ 14)
+      × ((env : Env) (x : Arrays)
+          → Given now.parent.now now.t now.solves env
+          → Held now.a.now now.b.now now.p.now now.inv.now now.args.w.old now.args.out.old x
+          → Held now.a.now now.b.now now.p.now now.inv.now now.w.old now.out.old (bodies env x now.e));
+  loop-e-measure = λ now. 14 - now.e;
+  loop-solve = λ now.
+      (now.solve ≤ now.solves)
+      × ((env : Env) (x : Arrays)
+          → Given now.parent.now now.t now.solves env
+          → Held now.a.now now.b.now now.p.now now.inv.now now.args.w.old now.args.out.old x
+          → Held now.a.now now.b.now now.p.now now.inv.now now.w.old now.out.old (solved env x now.e now.solve));
+  loop-solve-measure = λ now. now.solves - now.solve;
+  loop-i = λ now.
+      (now.i ≤ 50)
+      × ((env : Env) (x : Arrays)
+          → Given now.parent.now now.t now.solves env
+          → Held now.a.now now.b.now now.p.now now.inv.now now.args.w.old now.args.out.old x
+          → Held now.a.now now.b.now now.p.now now.inv.now now.w.old now.out.old
+              (posed env x now.e now.solve now.i));
+  loop-i-measure = λ now. 50 - now.i;
+  loop-j = λ now.
+      (env : Env) (x : Arrays)
+      → Given now.parent.now now.t now.solves env
+      → Held now.a.now now.b.now now.p.now now.inv.now now.args.w.old now.args.out.old x
+      → (n : ℕ)
+      → n < now.j
+      → get_elem? now.q n
+        ≡ some (eval (in_bone env now.e now.solve now.i) (posed env x now.e now.solve now.i) (Pose.mixed n));
+  loop-j-measure = λ now. 4 - now.j;
+  loop-i-2 = λ now.
+      (now.i ≤ 50)
+      × ((env : Env) (x : Arrays)
+          → Given now.parent.now now.t now.solves env
+          → Held now.a.now now.b.now now.p.now now.inv.now now.args.w.old now.args.out.old x
+          → Held now.a.now now.b.now now.p.now now.inv.now now.w.old now.out.old
+              (covered env x now.e now.solves now.i));
+  loop-i-2-measure = λ now. 50 - now.i;
+}
+
+-- And of `simd`.
+
+abbrev pub simd-all {𝓁} : simd-all-given {𝓁, _}
+simd-all = record {
+  loop-e = λ now.
+      (now.e ≤ 14)
+      × ((env : Env) (x : Arrays)
+          → Given now.parent.now now.t now.solves env
+          → Held now.a.now now.b.now now.p.now now.inv.now now.args.w.old now.args.out.old x
+          → Held now.a.now now.b.now now.p.now now.inv.now now.w.old now.out.old (bodies env x now.e));
+  loop-e-measure = λ now. 14 - now.e;
+  loop-solve = λ now.
+      (now.solve ≤ now.solves)
+      × ((env : Env) (x : Arrays)
+          → Given now.parent.now now.t now.solves env
+          → Held now.a.now now.b.now now.p.now now.inv.now now.args.w.old now.args.out.old x
+          → Held now.a.now now.b.now now.p.now now.inv.now now.w.old now.out.old (solved env x now.e now.solve));
+  loop-solve-measure = λ now. now.solves - now.solve;
+  loop-i = λ now.
+      (now.i ≤ 50)
+      × ((env : Env) (x : Arrays)
+          → Given now.parent.now now.t now.solves env
+          → Held now.a.now now.b.now now.p.now now.inv.now now.args.w.old now.args.out.old x
+          → Held now.a.now now.b.now now.p.now now.inv.now now.w.old now.out.old
+              (posed env x now.e now.solve now.i));
+  loop-i-measure = λ now. 50 - now.i;
+  loop-i-2 = λ now.
+      (now.i ≤ 50)
+      × ((env : Env) (x : Arrays)
+          → Given now.parent.now now.t now.solves env
+          → Held now.a.now now.b.now now.p.now now.inv.now now.args.w.old now.args.out.old x
+          → Held now.a.now now.b.now now.p.now now.inv.now now.w.old now.out.old
+              (covered env x now.e now.solves now.i));
+  loop-i-2-measure = λ now. 50 - now.i;
+  loop-c = λ now.
+      (now.c ≤ 4)
+      × ((env : Env) (x : Arrays)
+          → Given now.parent.now now.t now.solves env
+          → Held now.a.now now.b.now now.p.now now.inv.now now.args.w.old now.args.out.old x
+          → Holds now.out.old
+              (stored (now.c * 4) now.at
+                (λ n. eval (in_skin env now.e now.i) (covered env x now.e now.solves now.i) (Pose.skinned n))
+                (covered env x now.e now.solves now.i Pose.out)));
+  loop-c-measure = λ now. 4 - now.c;
+}

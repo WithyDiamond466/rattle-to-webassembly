@@ -1,0 +1,61 @@
+-- Words in a memory of bytes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.pose.specs.Lemmas.Numbers use leb_no, leb_yes, ltb_no, ltb_yes
+from Rattle.pose.specs.Wasm use Memory, put, word
+from native.Bool use leb, ltb
+from native.Nat use add-zero
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, ◌≡◌
+
+-- Every address holds a byte.
+abbrev pub Bytes : Memory → Type 0
+Bytes m = (at : ℕ) → m at < 2 ^ 8
+
+pub word-lt : (m : Memory) (a : ℕ) → Bytes m → word m a < 2 ^ 32
+word-lt m a bytes = omega (bytes a, bytes (a + 1), bytes (a + 2), bytes (a + 3))
+
+pub put-bytes : (m : Memory) (a w : ℕ) → Bytes m → Bytes (put m a w)
+put-bytes m a w bytes at = go (leb a at && ltb at (a + 4))
+  where
+    go : (b : Bool) → cond b (w / 256 ^ (at - a) % 256) (m at) < 2 ^ 8
+    go true = omega
+    go false = bytes at
+
+pub put-outside : (m : Memory) (a w at : ℕ) → (at < a) ⊎ (a + 4 ≤ at) → put m a w at ≡ m at
+put-outside m a w at (inl h) = rw (leb_no a at h) refl
+put-outside m a w at (inr h) = rw (ltb_no at (a + 4) h) (go (leb a at))
+  where
+    go : (b : Bool) → cond (b && false) (w / 256 ^ (at - a) % 256) (m at) ≡ m at
+    go true = refl
+    go false = refl
+
+put-inside : (m : Memory) (a w i : ℕ) → i < 4 → put m a w (a + i) ≡ w / 256 ^ i % 256
+put-inside m a w i h =
+    let offset : a + i - a ≡ i = omega in
+    rw (leb_yes a (a + i) omega, ltb_yes (a + i) (a + 4) omega, offset) refl
+
+pub word-put : (m : Memory) (a w : ℕ) → w < 2 ^ 32 → word (put m a w) a ≡ w
+word-put m a w small =
+    let start : put m a w (a + 0) ≡ w % 256 = omega (put-inside m a w 0 omega) in
+    let first : put m a w a ≡ w % 256 = rw (add-zero a) at start in
+    omega (first, put-inside m a w 1 omega, put-inside m a w 2 omega, put-inside m a w 3 omega)
+
+pub word-put_apart :
+    (m : Memory) (a w b : ℕ) → (b + 4 ≤ a) ⊎ (a + 4 ≤ b) → word (put m a w) b ≡ word m b
+word-put_apart m a w b (inl h) =
+    omega (
+      put-outside m a w b (inl omega), put-outside m a w (b + 1) (inl omega), put-outside m a w (b + 2) (inl omega),
+      put-outside m a w (b + 3) (inl omega))
+word-put_apart m a w b (inr h) =
+    omega (
+      put-outside m a w b (inr omega), put-outside m a w (b + 1) (inr omega), put-outside m a w (b + 2) (inr omega),
+      put-outside m a w (b + 3) (inr omega))
+
+pub word-same : (m m' : Memory) (a : ℕ)
+    → ((i : ℕ) → i < 4 → m (a + i) ≡ m' (a + i))
+    → word m a ≡ word m' a
+word-same m m' a same =
+    let first : m a ≡ m' a = rw (add-zero a) at (same 0 omega) in
+    omega (first, same 1 omega, same 2 omega, same 3 omega)

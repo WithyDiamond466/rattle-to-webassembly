@@ -1,0 +1,66 @@
+-- The plan of the module with vectors stores the skinned pose column by column. It gives the same arrays as the other.
+
+from Prim.Native.Nat use ℕ
+from Rattle.pose.specs.Plan use Arrays, Env, Job, Plan, bind, count, eval, lit, means, term, turns, write_all
+from Rattle.pose.specs.Pose use bones, columns, covered, e, i, plan, pose, solve, solves, vector_plan, vector_pose
+from Rattle.pose.specs.Same use Call, Same, answer, enough, env, floats
+from std.Bool use cond
+from std.List use List
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+same_bone : (env : Env) (a : Arrays) → means env columns a ≡ means env covered a
+unfolding means turns write_all eval
+same_bone env a = refl
+
+pub same_plan : (env : Env) (a : Arrays) → means env vector_plan a ≡ means env plan a
+unfolding means
+same_plan env a =
+    let skins : (env : Env) (a : Arrays)
+            → turns 50 (λ n. means (bind i n env) columns) a ≡ turns 50 (λ n. means (bind i n env) covered) a =
+        λ env a. ap (λ (f : ℕ → Arrays → Arrays). turns 50 f a) (λ k n a. same_bone (bind i n env) a k) in
+    ap (λ (f : ℕ → Arrays → Arrays). turns 14 f a)
+      (λ k n a.
+        skins (bind e n env)
+          (turns (count (bind e n env) (term 1 solves (lit 0))) (λ m. means (bind solve m (bind e n env)) bones) a) k)
+
+-- A module that does one plan does every plan that gives the same arrays.
+replanned : (job : Job) (p : Plan) (name bytes : List ℕ)
+    → ((env : Env) (a : Arrays) → means env p a ≡ means env job.plan a)
+    → Same (record job { plan = p }) name bytes
+    → Same job name bytes
+replanned job p name bytes same it = record {
+  it = it.it;
+  decodes = it.decodes;
+  closed = it.closed;
+  typed = record {
+    index = it.typed.index;
+    function = it.typed.function;
+    is_exported = it.typed.is_exported;
+    is_there = it.typed.is_there;
+    takes = it.typed.takes;
+    gives = it.typed.gives;
+  };
+  answers = λ c named proper.
+    let (steps, s, ends, does) =
+      it.answers c named (record {
+        counted = proper.counted;
+        words = proper.words;
+        bytes = proper.bytes;
+        small = proper.small;
+        fits = proper.fits;
+        apart = proper.apart;
+      }) in
+    (steps, s, ends, record {
+      result = does.result;
+      holds = λ x j there less. does.holds x j there less ∙ ap (λ (a : Arrays). a x.address j) (answers_same c);
+      others = does.others;
+      globals = does.globals;
+    });
+}
+  where
+    answers_same : (c : Call) → answer (record job { plan = p }) c ≡ answer job c
+    answers_same c =
+        ap (λ (a : Arrays). cond (enough c job.arrays) a (floats c c.memory)) (same (env job c) (floats c c.memory))
+
+pub by_columns : (name bytes : List ℕ) → Same vector_pose name bytes → Same pose name bytes
+by_columns name bytes = replanned pose vector_plan name bytes same_plan

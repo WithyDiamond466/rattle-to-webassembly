@@ -1,0 +1,331 @@
+//! Looks through MIR before it is translated: which locals always have one value where they are used,
+//! and what a region changes.
+
+use mir::{Body, FunctionRef, GenericArg, Intrinsic, List, Local, Mask, Operand, Place, Projection, Rvalue, Statement, VectorOp};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Unset,
+    Set,
+    /// It was set in a region that has ended.
+    Ended,
+    /// It needs a slot, since a use may see one of several values.
+    Changes,
+}
+
+#[derive(Drop)]
+pub(crate) struct Scan {
+    states: Vec<State>,
+    pub(crate) uses: Vec<u32>,
+    set_here: Vec<Local>,
+    pub(crate) makes_calls: bool,
+}
+
+/// What a region sets, and whether it writes memory.
+#[derive(Drop)]
+pub(crate) struct Effects {
+    pub(crate) sets: Vec<Local>,
+    pub(crate) writes: bool,
+}
+
+impl Scan {
+    pub(crate) fn new(count: usize, parameter_count: usize, body: Body<'_>) -> Self {
+        let mut scan = Scan {
+            states: Vec::new(),
+            uses: Vec::new(),
+            set_here: Vec::new(),
+            makes_calls: false,
+        };
+        scan.states.resize(count, State::Unset);
+        scan.uses.resize(count, 0);
+        for index in 0..parameter_count {
+            scan.states[index] = State::Set;
+        }
+        scan.region(body);
+        scan
+    }
+
+    pub(crate) fn changes(&self, local: Local) -> bool {
+        self.states[local as usize] == State::Changes
+    }
+
+    fn region(&mut self, body: Body<'_>) {
+        let start = self.set_here.len();
+        self.body(body);
+        while self.set_here.len() > start {
+            if let Some(local) = self.set_here.pop()
+                && self.states[local as usize] == State::Set
+            {
+                self.states[local as usize] = State::Ended;
+            }
+        }
+    }
+
+    fn body(&mut self, body: Body<'_>) {
+        for statement in body {
+            self.statement(&statement);
+        }
+    }
+
+    fn set(&mut self, local: Local) {
+        let state = &mut self.states[local as usize];
+        if *state == State::Unset {
+            *state = State::Set;
+            self.set_here.push(local);
+        } else {
+            *state = State::Changes;
+        }
+    }
+
+    fn operand(&mut self, operand: Operand) {
+        if let Operand::Copy(local) = operand {
+            self.uses[local as usize] += 1;
+            if self.states[local as usize] != State::Set {
+                self.states[local as usize] = State::Changes;
+            }
+        }
+    }
+
+    fn operands(&mut self, operands: &List<'_, Operand>) {
+        for operand in operands.clone() {
+            self.operand(operand);
+        }
+    }
+
+    fn place(&mut self, place: &Place<'_>) {
+        self.operand(place.pointer);
+        for projection in place.projections.clone() {
+            match projection {
+                Projection::Element(operand) | Projection::Further(operand) => self.operand(operand),
+                Projection::Field(_, _) | Projection::Unaligned => {}
+            }
+        }
+    }
+
+    fn mask(&mut self, mask: Mask) {
+        match mask {
+            Mask::TrueLanes(it) | Mask::TopBits(it) | Mask::SetBits(it) | Mask::FirstLanes(it) => {
+                self.operand(it);
+            }
+        }
+    }
+
+    fn argument(&mut self, argument: GenericArg) {
+        match argument {
+            GenericArg::Known(_) => {}
+            GenericArg::FromTable(it) | GenericArg::TablePart(it, _) => self.operand(it),
+        }
+    }
+
+    fn function(&mut self, function: &FunctionRef<'_>) {
+        match function {
+            FunctionRef::Function(_, arguments) => {
+                for argument in arguments.clone() {
+                    self.argument(argument);
+                }
+            }
+            FunctionRef::Method(witness, _, _, arguments) => {
+                self.argument(*witness);
+                for argument in arguments.clone() {
+                    self.argument(argument);
+                }
+            }
+            FunctionRef::Indirect(it) | FunctionRef::IndirectC(it) => self.operand(*it),
+        }
+    }
+
+    fn rvalue(&mut self, value: &Rvalue<'_>) {
+        match value {
+            Rvalue::Unary(_, _, a) => {
+                self.operand(*a);
+                // Turning an integer's bytes around is a call.
+                self.makes_calls = true;
+            }
+            Rvalue::Operand(a)
+            | Rvalue::Cast(_, _, a)
+            | Rvalue::TruncatingCast(_, _, a)
+            | Rvalue::SaturatingCast(_, _, a)
+            | Rvalue::BitCast(_, _, a)
+            | Rvalue::RoundingCast(_, _, _, a)
+            | Rvalue::ChooseBits(_, a)
+            | Rvalue::Extract(a, _, _)
+            | Rvalue::VariantOf(a) => self.operand(*a),
+            Rvalue::Binary(_, _, a, b) => {
+                self.operand(*a);
+                self.operand(*b);
+                // A float's remainder is a call.
+                self.makes_calls = true;
+            }
+            Rvalue::MulAdd(_, _, a, b, c) => {
+                self.operand(*a);
+                self.operand(*b);
+                self.operand(*c);
+            }
+            Rvalue::Construct(_, _, operands) => self.operands(operands),
+            Rvalue::Intrinsic(intrinsic, operands) => {
+                self.operands(operands);
+                // JavaScript may call the program back.
+                self.makes_calls = self.makes_calls || matches!(intrinsic, Intrinsic::SystemCall(_));
+            }
+            Rvalue::Load(place) | Rvalue::AddressOf(place) | Rvalue::VariantAt(place) => {
+                self.place(place);
+            }
+            Rvalue::SizeFrom(it) | Rvalue::AlignFrom(it) => self.argument(*it),
+            Rvalue::IsSame(a, b) => {
+                self.argument(*a);
+                self.argument(*b);
+            }
+            Rvalue::FunctionPointer(function) => self.function(function),
+            Rvalue::SizeOf(_)
+            | Rvalue::AlignOf(_)
+            | Rvalue::ConstValue(_)
+            | Rvalue::CFunctionPointer(_)
+            | Rvalue::TablePointer(_)
+            | Rvalue::StaticPointer(_)
+            | Rvalue::ThreadLocalPointer(_) => {}
+        }
+    }
+
+    fn vector(&mut self, op: &VectorOp<'_>) {
+        match op {
+            VectorOp::EachLane(value) | VectorOp::AllOnesIf(value) => self.rvalue(value),
+            VectorOp::LaneIndices => {}
+            VectorOp::Select(mask, a, b)
+            | VectorOp::MaskedLoad(mask, a, b)
+            | VectorOp::Gather(mask, a, b)
+            | VectorOp::MaskedStore(mask, a, b)
+            | VectorOp::Scatter(mask, a, b) => {
+                self.mask(*mask);
+                self.operand(*a);
+                self.operand(*b);
+            }
+            VectorOp::Fold(_, a, b)
+            | VectorOp::GetLane(a, b)
+            | VectorOp::Shuffle(a, b, _)
+            | VectorOp::Swizzle(_, a, b)
+            | VectorOp::Sha256Rounds(a, b) => {
+                self.operand(*a);
+                self.operand(*b);
+            }
+            VectorOp::SetLane(a, b, c) | VectorOp::ShuffleBy(a, b, c) => {
+                self.operand(*a);
+                self.operand(*b);
+                self.operand(*c);
+            }
+            VectorOp::ToBools(mask) => self.mask(*mask),
+            VectorOp::ToBitmask(a)
+            | VectorOp::FromArray(a)
+            | VectorOp::ToArray(a)
+            | VectorOp::Reinterpret(a)
+            | VectorOp::Sha256Schedule(a) => self.operand(*a),
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement<'_>) {
+        match statement {
+            Statement::Assign(local, value) => {
+                self.rvalue(value);
+                self.set(*local);
+            }
+            Statement::Store(place, operand) => {
+                self.place(place);
+                self.operand(*operand);
+            }
+            Statement::Vector(local, op) => {
+                self.vector(op);
+                self.set(*local);
+            }
+            Statement::Bulk(local, _, operands) => {
+                // So is comparing bytes.
+                self.makes_calls = true;
+                self.operands(operands);
+                self.set(*local);
+            }
+            Statement::Call(local, function, operands) => {
+                self.makes_calls = true;
+                self.function(function);
+                self.operands(operands);
+                self.set(*local);
+            }
+            Statement::ReadConstant(local, witness, _, _) => {
+                self.argument(*witness);
+                self.set(*local);
+            }
+            Statement::WithStorage(local, _, inner) => {
+                self.set(*local);
+                self.body(inner.clone());
+            }
+            Statement::WithWitness(it, _, _, _, inner) => {
+                self.operand(*it);
+                self.region(inner.clone());
+            }
+            Statement::Cond(test, yes, no) => {
+                self.operand(*test);
+                self.region(yes.clone());
+                self.region(no.clone());
+            }
+            Statement::Switch(test, arms, otherwise) => {
+                self.operand(*test);
+                for arm in arms.clone() {
+                    self.region(arm.body.clone());
+                }
+                self.region(otherwise.clone());
+            }
+            Statement::Block(inner) | Statement::Loop(inner) => self.region(inner.clone()),
+            Statement::Return(operand) => self.operand(*operand),
+            Statement::Exit(_)
+            | Statement::Label(_)
+            | Statement::Abort(_)
+            | Statement::Unreachable => {}
+        }
+    }
+}
+
+impl Effects {
+    pub(crate) fn of(body: Body<'_>) -> Self {
+        let mut effects = Effects { sets: Vec::new(), writes: false };
+        effects.body(body);
+        effects
+    }
+
+    pub(crate) fn body(&mut self, body: Body<'_>) {
+        for statement in body {
+            match &statement {
+                Statement::Assign(local, Rvalue::Intrinsic(_, _)) => {
+                    self.sets.push(*local);
+                    self.writes = true;
+                }
+                Statement::Assign(local, _) => self.sets.push(*local),
+                Statement::Vector(local, _)
+                | Statement::Bulk(local, _, _)
+                | Statement::Call(local, _, _)
+                | Statement::ReadConstant(local, _, _, _) => {
+                    self.sets.push(*local);
+                    self.writes = true;
+                }
+                Statement::Store(_, _) => self.writes = true,
+                Statement::WithStorage(local, _, inner) => {
+                    self.sets.push(*local);
+                    self.body(inner.clone());
+                }
+                Statement::WithWitness(_, _, _, _, inner) => self.body(inner.clone()),
+                Statement::Cond(_, yes, no) => {
+                    self.body(yes.clone());
+                    self.body(no.clone());
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    for arm in arms.clone() {
+                        self.body(arm.body.clone());
+                    }
+                    self.body(otherwise.clone());
+                }
+                Statement::Block(inner) | Statement::Loop(inner) => self.body(inner.clone()),
+                Statement::Exit(_)
+                | Statement::Return(_)
+                | Statement::Label(_)
+                | Statement::Abort(_)
+                | Statement::Unreachable => {}
+            }
+        }
+    }
+}

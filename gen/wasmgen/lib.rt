@@ -1,0 +1,479 @@
+//! Writes MIR functions as one WebAssembly module.
+//!
+//! NOTHING HERE IS PROVED. The tests compare its modules with the MIR interpreter and with the
+//! release compiler's native code.
+//!
+//! `usize` and pointers have 64 bits, as in the x86-64 MIR that this reads, and memory has 32, so an
+//! access takes an address's low half. An integer of 8 or 16 bits is kept in an `i32` that holds its
+//! value, so with the high bits clear, or copies of the sign.
+//!
+//! Memory starts with the stack, which grows down, and then has the statics. JavaScript may take
+//! what is from `heap_base` to the end that memory has at first. The program's own heap is after that end.
+//!
+//! Function pointers and `dyn` are described in `indirect`. A function that no crate defines is imported from
+//! JavaScript.
+//!
+//! The idea of taking MIR's structured control straight to wasm's follows the scalar backend in
+//! GordonSmith/rattle (Apache-2.0). The code is our own.
+
+#![targets("x86_64-linux")]
+
+mod emit;
+mod function;
+mod graph;
+mod indirect;
+mod long;
+mod numeric;
+mod ops;
+mod scan;
+mod statics;
+mod types;
+mod vector;
+mod writer;
+
+pub use graph::Options;
+
+use base::{ItemId, Name};
+use function::Compiled;
+use indirect::Crossing;
+use layout::{Concrete, ItemMap, Types};
+use limits::CompilationConfig;
+use mir::{PackedDeclaration, PackedFunction};
+use statics::Statics;
+use std::collections::HashMap;
+use writer::Writer;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ValType {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+}
+
+impl ValType {
+    fn code(self) -> u8 {
+        match self {
+            ValType::I32 => 0x7F,
+            ValType::I64 => 0x7E,
+            ValType::F32 => 0x7D,
+            ValType::F64 => 0x7C,
+            ValType::V128 => 0x7B,
+        }
+    }
+}
+
+/// The functions that are called, in the order of the module's indices, and all else that these need.
+#[derive(Drop)]
+pub(crate) struct Queue<'a> {
+    ids: Vec<ItemId>,
+    indices: HashMap<u64, u32>,
+    pub(crate) statics: Statics,
+    functions: &'a [(ItemId, (Name, PackedFunction))],
+    by_id: HashMap<u64, usize>,
+    pub(crate) types: Types<'a>,
+    /// The finished copy of each instance of a generic function that a pointer may lead to.
+    copies: HashMap<(u64, Vec<Concrete>), ItemId>,
+    /// The functions that no crate defines, by their ids.
+    pub(crate) foreign: HashMap<u64, Foreign>,
+    imports: Vec<Import>,
+    /// How many imports there are. They come before the module's own functions, so this has to be known at the start.
+    first: u32,
+    signatures: Vec<(Vec<ValType>, Vec<ValType>)>,
+    /// The table of functions, without its first position, which has none.
+    entries: Vec<Entry>,
+    /// Whether code uses the table. A module without that has no table.
+    pub(crate) calls_pointers: bool,
+    entry_positions: HashMap<(u64, bool), u32>,
+    tables: HashMap<Concrete, u32>,
+    table_order: Vec<(Concrete, u32)>,
+    tables_done: usize,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Foreign {
+    pub(crate) name: String,
+    /// It calls its first argument, which is an `extern "C" fn`.
+    pub(crate) calls_pointer: bool,
+}
+
+#[derive(Drop)]
+struct Import {
+    name: String,
+    signature: u32,
+}
+
+/// A function in the table, by its position among the compiled ones.
+#[derive(Clone, Copy)]
+enum Entry {
+    Own(u32),
+    /// In the form that JavaScript can call.
+    ForC(u32),
+}
+
+impl<'a> Queue<'a> {
+    /// The function's index in the module, which it gets when it is first named.
+    pub(crate) fn index_of(&mut self, id: ItemId) -> u32 {
+        if let Some(index) = self.indices.get(&id.to_bits()) {
+            return *index;
+        }
+        let index = self.first + self.ids.len() as u32;
+        self.indices.insert(id.to_bits(), index);
+        self.ids.push(id);
+        index
+    }
+}
+
+const PAGE: u32 = 1 << 16;
+
+/// A program's MIR. The last two are what `rtm::Links` says.
+#[derive(Drop)]
+pub struct Program<'a> {
+    pub functions: &'a [(ItemId, (Name, PackedFunction))],
+    pub declarations: &'a [(ItemId, (Name, PackedDeclaration))],
+    pub exposed: &'a [(ItemId, (Name, PackedFunction))],
+    pub foreign: &'a [Name],
+    /// The size of the stack in bytes.
+    pub stack: u32,
+}
+
+/// Compiles the crate's root functions with these names, and all that they call.
+///
+/// With `traps`, a statement that isn't supported becomes a trap, and is noted there. So the module
+/// may stop where the program wouldn't, but it never goes on with a wrong value.
+pub fn compile(
+    crate_name: &str,
+    exports: &[String],
+    program: &Program<'_>,
+    mut traps: Option<&mut Vec<String>>,
+    options: Options,
+) -> Result<Vec<u8>, String> {
+    let mut items = ItemMap::new(CompilationConfig::default());
+    let mut seen: HashMap<u64, usize> = HashMap::new();
+    for (index, (id, (_, declaration))) in program.declarations.iter().enumerate() {
+        if seen.insert(id.to_bits(), index).is_none() {
+            items.insert(*id, &declaration.get());
+        }
+    }
+    // The number of imports and what the calls need of the stack are only known at the end, so a program is compiled
+    // twice if it has imports, or calls whose depth is unknown.
+    let (mut first, mut checks) = (0, false);
+    for _ in 0..4 {
+        let mut noted = Vec::new();
+        let own = if traps.is_some() { Some(&mut noted) } else { None };
+        let (count, needs, module) = attempt(crate_name, exports, program, &items, own, options, first, checks)?;
+        if count == first && needs == checks {
+            if let Some(traps) = &mut traps {
+                traps.append(&mut noted);
+            }
+            return Ok(module);
+        }
+        (first, checks) = (count, needs);
+    }
+    Err(String::from("error: the number of imports doesn't settle"))
+}
+
+/// The number of imports, whether the stack may be too small, and a module that is right if `first` and `checks` are those.
+fn attempt(
+    crate_name: &str,
+    exports: &[String],
+    program: &Program<'_>,
+    items: &ItemMap,
+    mut traps: Option<&mut Vec<String>>,
+    options: Options,
+    first: u32,
+    checks: bool,
+) -> Result<(u32, bool, Vec<u8>), String> {
+    let mut queue = Queue {
+        ids: Vec::new(),
+        indices: HashMap::new(),
+        statics: Statics::new(program.stack),
+        functions: program.functions,
+        by_id: HashMap::new(),
+        types: Types::new(items),
+        copies: HashMap::new(),
+        foreign: HashMap::new(),
+        imports: Vec::new(),
+        first,
+        signatures: Vec::new(),
+        entries: Vec::new(),
+        calls_pointers: false,
+        entry_positions: HashMap::new(),
+        tables: HashMap::new(),
+        table_order: Vec::new(),
+        tables_done: 0,
+    };
+    for (index, function) in program.functions.iter().enumerate() {
+        queue.by_id.insert(function.0.to_bits(), index);
+    }
+    for (id, (_, declaration)) in program.declarations {
+        queue.statics.declare(*id, declaration);
+    }
+    for (copy, (name, function)) in program.exposed {
+        if let Err(error) = queue.expose(*copy, function) {
+            return Err(format!("error: `{}`: {error}", name.as_str()));
+        }
+    }
+    for name in program.foreign {
+        // A name is the function's path and `::adapter`. The compiler's own functions have a `-`.
+        let mut parts: Vec<&str> = name.as_str().split("::").collect();
+        parts.pop();
+        let Some(last) = parts.pop() else { continue };
+        let own = Foreign { name: String::from(last), calls_pointer: last.starts_with("call-") };
+        queue.foreign.insert(ItemId::root("extern").child(name.as_str()).to_bits(), own);
+    }
+    for (position, export) in exports.iter().enumerate() {
+        if queue.index_of(ItemId::root(crate_name).child(export)) != first + position as u32 {
+            return Err(format!("error: `{export}` is exported twice"));
+        }
+    }
+
+    let mut compiled: Vec<Compiled> = Vec::new();
+    loop {
+        let next = compiled.len();
+        if next < queue.ids.len() {
+            let id = queue.ids[next];
+            let Some(position) = queue.by_id.get(&id.to_bits()) else {
+                let what = match exports.get(next) {
+                    Some(export) => format!("`{crate_name}::{export}`"),
+                    None => format!("called function with id {:x}", id.to_bits()),
+                };
+                return Err(format!("error: no MIR for {what}"));
+            };
+            let (_, (name, packed)) = &program.functions[*position];
+            let mut own = Vec::new();
+            let noted = if traps.is_some() { Some(&mut own) } else { None };
+            let result = function::compile(&packed.get(), items, &mut queue, noted, options, checks);
+            if let Some(traps) = &mut traps {
+                for error in own {
+                    traps.push(format!("`{}`: {error}", name.as_str()));
+                }
+            }
+            match result {
+                Ok(it) => compiled.push(it),
+                Err(error) => {
+                    return Err(format!("error: can't compile `{}`: {error}", name.as_str()));
+                }
+            }
+            continue;
+        }
+        // A static or a table may name more functions.
+        let did_more = match queue.write_static(items) {
+            Ok(false) => queue.fill_table(),
+            other => other,
+        };
+        match did_more {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => return Err(format!("error: can't write a static or a table: {error}")),
+        }
+    }
+    let module = module(exports, &compiled, &mut queue, checks)?;
+    let needs = !fits(&compiled, first, program.stack - graph::LOWEST);
+    Ok((queue.imports.len() as u32, needs, module))
+}
+
+/// Whether the deepest calls leave the stack as it must be. No for calls that come back to a function, or that nobody knows.
+fn fits(compiled: &[Compiled], first: u32, room: u32) -> bool {
+    // What each function needs with all that it calls, where that is known, and plus one.
+    let mut needs: Vec<u64> = Vec::new();
+    needs.resize(compiled.len(), 0);
+    let mut left = compiled.len();
+    while left > 0 {
+        let before = left;
+        for (index, it) in compiled.iter().enumerate() {
+            if needs[index] != 0 || it.calls_unknown {
+                continue;
+            }
+            let mut most = Some(0);
+            for call in &it.calls {
+                // An import may call back.
+                let own = if *call < first { 0 } else { needs[(*call - first) as usize] };
+                most = match most {
+                    Some(most) if own != 0 => Some(own.max(most)),
+                    _ => None,
+                };
+            }
+            if let Some(most) = most {
+                needs[index] = most.max(1) + it.takes_stack as u64;
+                left -= 1;
+            }
+        }
+        if left == before {
+            return false;
+        }
+    }
+    needs.iter().all(|need| *need <= room as u64)
+}
+
+fn module(exports: &[String], compiled: &[Compiled], queue: &mut Queue<'_>, checks: bool) -> Result<Vec<u8>, String> {
+    let (mut of_functions, mut code) = (Writer::new(), Writer::new());
+    for it in compiled {
+        of_functions.unsigned(queue.signature(&it.parameters, &it.results) as u64);
+        code.sized(&it.body);
+    }
+    let mut count = compiled.len();
+    // The form of each function that JavaScript can call, where that isn't the function itself.
+    let mut outer: HashMap<u32, u32> = HashMap::new();
+    let mut wanted = Vec::new();
+    for (index, name) in exports.iter().enumerate() {
+        if compiled[index].has_bytes {
+            return Err(format!("error: `{name}` takes or gives a type that JavaScript can't pass"));
+        }
+        wanted.push(index as u32);
+    }
+    for entry in &queue.entries {
+        if let Entry::ForC(position) = entry {
+            if compiled[*position as usize].has_bytes {
+                return Err(String::from("error: an `extern` function takes or gives a type that JavaScript can't pass"));
+            }
+            wanted.push(*position);
+        }
+    }
+    for position in wanted {
+        if outer.contains_key(&position) {
+            continue;
+        }
+        let it = &compiled[position as usize];
+        let mut index = queue.first + position;
+        let gives_word = it.gives.len() == 1 && matches!(it.gives[0], Crossing::Word(_));
+        if gives_word || it.takes.iter().any(|crossing| *crossing != Crossing::Same) {
+            let mut parameters = Vec::new();
+            for (at, ty) in it.parameters.iter().enumerate() {
+                parameters.push(it.takes[at].outside(*ty));
+            }
+            let results = if gives_word { vec![ValType::I32] } else { it.results.clone() };
+            of_functions.unsigned(queue.signature(&parameters, &results) as u64);
+            code.sized(&wrapper(it, index, gives_word));
+            index = queue.first + count as u32;
+            count += 1;
+        }
+        outer.insert(position, index);
+    }
+
+    let has_table = !queue.entries.is_empty() || queue.calls_pointers;
+    let mut export = Writer::new();
+    let message = queue.statics.message;
+    export.unsigned(exports.len() as u64 + 2 + has_table as u64 + (message != 0) as u64 + checks as u64);
+    for (index, name) in exports.iter().enumerate() {
+        export.sized(name.as_bytes());
+        export.byte(0);
+        export.unsigned(outer[&(index as u32)] as u64);
+    }
+    export.sized(b"memory");
+    export.raw(&[2, 0]);
+    export.sized(b"heap_base");
+    export.raw(&[3, 1]);
+    if message != 0 {
+        export.sized(b"message");
+        export.raw(&[3, 2]);
+    }
+    if checks {
+        // Its value is too low if the program stopped because the stack was full.
+        export.sized(b"stack");
+        export.raw(&[3, 0]);
+    }
+    if has_table {
+        export.sized(b"functions");
+        export.raw(&[1, 0]);
+    }
+
+    let mut types = Writer::new();
+    types.unsigned(queue.signatures.len() as u64);
+    for (parameters, results) in &queue.signatures {
+        types.byte(0x60);
+        for list in [parameters, results] {
+            types.unsigned(list.len() as u64);
+            for it in list {
+                types.byte(it.code());
+            }
+        }
+    }
+    let end = queue.statics.end.next_multiple_of(16);
+    let mut memory = Writer::new();
+    memory.raw(&[1, 0]);
+    memory.unsigned(end.div_ceil(PAGE) as u64);
+    // The stack's end, which changes, where the heap may start, and where a panic's text is told.
+    let mut globals = Writer::new();
+    globals.byte(3);
+    for (is_mutable, value) in [(1, queue.statics.start), (0, end), (0, message)] {
+        globals.raw(&[0x7F, is_mutable, 0x41]);
+        globals.signed(value as i64);
+        globals.byte(0x0B);
+    }
+
+    let mut out = Writer::new();
+    out.raw(b"\0asm\x01\0\0\0");
+    out.section(1, &types.bytes);
+    if !queue.imports.is_empty() {
+        let mut imports = Writer::new();
+        imports.unsigned(queue.imports.len() as u64);
+        for it in &queue.imports {
+            imports.sized(b"env");
+            imports.sized(it.name.as_bytes());
+            imports.byte(0);
+            imports.unsigned(it.signature as u64);
+        }
+        out.section(2, &imports.bytes);
+    }
+    out.section(3, &counted(count, &of_functions.bytes));
+    if has_table {
+        // JavaScript may add functions, so it has no greatest size.
+        let mut table = Writer::new();
+        table.raw(&[1, 0x70, 0]);
+        table.unsigned(queue.entries.len() as u64 + 1);
+        out.section(4, &table.bytes);
+    }
+    out.section(5, &memory.bytes);
+    out.section(6, &globals.bytes);
+    out.section(7, &export.bytes);
+    if !queue.entries.is_empty() {
+        let mut elements = Writer::new();
+        elements.raw(&[1, 0, 0x41, 1, 0x0B]);
+        elements.unsigned(queue.entries.len() as u64);
+        for entry in &queue.entries {
+            elements.unsigned(match entry {
+                Entry::Own(position) => queue.first + *position,
+                Entry::ForC(position) => outer[position],
+            } as u64);
+        }
+        out.section(9, &elements.bytes);
+    }
+    out.section(10, &counted(count, &code.bytes));
+    let data = queue.statics.data();
+    if !data.is_empty() {
+        let mut segment = Writer::new();
+        segment.raw(&[1, 0, 0x41]);
+        segment.signed(queue.statics.start as i64);
+        segment.byte(0x0B);
+        segment.sized(data);
+        out.section(11, &segment.bytes);
+    }
+    Ok(out.bytes)
+}
+
+fn counted(count: usize, items: &[u8]) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.unsigned(count as u64);
+    out.raw(items);
+    out.bytes
+}
+
+/// Lets JavaScript pass addresses and sizes as numbers of 32 bits, and any number for a small integer.
+fn wrapper(it: &Compiled, target: u32, gives_word: bool) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.byte(0);
+    for index in 0..it.parameters.len() {
+        out.byte(0x20);
+        out.unsigned(index as u64);
+        out.raw(&it.takes[index].inward());
+    }
+    out.byte(0x10);
+    out.unsigned(target as u64);
+    if gives_word {
+        out.byte(0xA7);
+    }
+    out.byte(0x0B);
+    out.bytes
+}

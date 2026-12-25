@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Bill</title>
+<style>
+  body { max-width: 26em; margin: 1em auto; padding: 0 1em; font: 16px system-ui }
+  textarea { box-sizing: border-box; width: 100%; height: 9em; font: 16px monospace }
+  pre { font-size: min(16px, 3.5vw) }
+</style>
+<p>A name, how many, and the price of one:</p>
+<textarea maxlength="10000">apples 6 0.45
+bread 2 3.20
+coffee 1 12.99
+cheese 0x 4
+</textarea>
+<pre></pre>
+<script type="module">
+  let lines = [];
+  const { exports } = await program({}, (line) => lines.push(line));
+  const typed = document.querySelector("textarea"), shown = document.querySelector("pre");
+  // A letter takes 3 bytes at most.
+  const size = 3 * typed.maxLength, at = exports.room(size);
+
+  typed.oninput = () => {
+    const { written } = new TextEncoder().encodeInto(typed.value, new Uint8Array(exports.memory.buffer, at, size));
+    lines = [];
+    exports.bill(at, written);
+    shown.textContent = lines.join("\n");
+  };
+  typed.oninput();
+</script>

@@ -1,0 +1,125 @@
+-- The two halves put together: the module's answer is the plan's, and so is the source's.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.pose.specs.Lemmas.Memory use word-lt
+from Rattle.pose.specs.Lemmas.Numbers use by_test, leb_no
+from Rattle.pose.specs.Lemmas.Places use member
+from Rattle.pose.specs.Lemmas.Source use bound
+from Rattle.pose.specs.Plan use Arrays
+from Rattle.pose.specs.Pose use pose
+from Rattle.pose.specs.Same use Call, Does, Proper, Same, answer, argument, enough, env
+from Rattle.pose.specs.Source use Given, Held
+from Rattle.pose.specs.Together use FrameGives, SameAsFrame, Shows, floats, integers, listed, signed
+from Rattle.pose.specs.Wasm use Module, State, bit
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, binary32, canonicalize
+from RattleIntegers.Integer use modulo
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, ◌∷◌, []
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+use Rattle.pose.specs.Pose as Pose
+use Rattle.pose.specs.Same as Same
+
+mod _ {A : Type 0} where
+  listed-length : (n : ℕ) (f : ℕ → A) → length (listed n f) ≡ n
+  listed-length zero f = refl
+  listed-length (suc n) f = ap suc (listed-length n _)
+
+  listed-is : (n : ℕ) (f : ℕ → A) (j : ℕ) (v : A) → get_elem? (listed n f) j ≡ some v → v ≡ f j
+  listed-is zero f j v found = absurd (grind_qf found)
+  listed-is (suc n) f zero v found = cc found
+  listed-is (suc n) f (suc j) v found = listed-is n (λ j. f (suc j)) j v found
+
+signed-is : (w : ℕ) → w < 2 ^ 32 → modulo (signed w) (2 ^ 32) ≡ w
+signed-is w below =
+    by_test (ltb w 0x80000000)
+      (λ yes. let small : w % 0x100000000 ≡ w = omega below in rw (yes) small)
+      (λ no.
+        let negative : leb 0x100000000 w ≡ false = leb_no _ _ below in
+        let back : 0x100000000 - suc ((0x100000000 - suc w) % 0x100000000) ≡ w = omega below in
+        rw (no, negative) back)
+
+mod _ (c : Call) (proper : Proper pose c) where
+  abbrev before : Arrays
+  before = Same.floats c c.memory
+
+  held : (x j : ℕ) (v : Float) → get_elem? (floats c x) j ≡ some v → canonicalize v ≡ before x j
+  held x j v found = ap canonicalize (listed-is _ _ j v found)
+
+  given : Given (integers c Pose.parent) (canonicalize (of_bits binary32 (argument c Pose.t))) (argument c Pose.solves)
+      (env pose c)
+  given = record {
+    parents = λ j n found.
+        sym (ap (λ z. modulo z (2 ^ 32)) (listed-is _ _ j n found) ∙ signed-is _ (word-lt c.memory _ proper.bytes));
+    time = refl;
+    times = refl;
+  }
+
+  start : Held (floats c Pose.a) (floats c Pose.b) (floats c Pose.p) (floats c Pose.inv) (floats c Pose.w)
+      (floats c Pose.out) before
+  start = record {
+    a-held = held Pose.a;
+    b-held = held Pose.b;
+    p-held = held Pose.p;
+    inv-held = held Pose.inv;
+    w-held = held Pose.w;
+    out-held = held Pose.out;
+  }
+
+  mod _ (result : Bool) (w out : List Float) (gives : FrameGives c result w out) where
+    long_enough : result ≡ enough c pose.arrays
+    long_enough = grind (gives.fits, listed-length)
+
+    shown : (x : ℕ) (l : List Float) (at_first : length l ≡ length (floats c x)) (s : State)
+        → ((j : ℕ) (v : Float) → get_elem? l j ≡ some v → canonicalize v ≡ answer pose c x j)
+        → ((j : ℕ) → j < argument c (x + 1) → Same.floats c s.memory x j ≡ answer pose c x j)
+        → Shows c s.memory x l
+    shown x l as_many s source target =
+        let many : length l ≡ argument c (x + 1) = as_many ∙ listed-length _ _ in
+        record {
+          as_many = many;
+          alike = λ j v found.
+              let inside : j < argument c (x + 1) = omega (bound l j found, many) in
+              target j inside ∙ sym (source j v found);
+        }
+
+    -- What the source leaves in `w` and `out`.
+    left_in : (e : Bool)
+        → result ≡ e
+        → ((j : ℕ) (v : Float) → get_elem? w j ≡ some v → canonicalize v ≡ answer pose c Pose.w j)
+          × ((j : ℕ) (v : Float) → get_elem? out j ≡ some v → canonicalize v ≡ answer pose c Pose.out j)
+    left_in true right =
+        let long : enough c pose.arrays ≡ true = sym long_enough ∙ right in
+        let does = gives.does right (env pose c) before given start in
+        rw (long) (does.w-held, does.out-held)
+    left_in false wrong =
+        let short : enough c pose.arrays ≡ false = sym long_enough ∙ wrong in
+        let same = gives.leaves wrong in
+        rw (short, same.0, same.1) (held Pose.w, held Pose.out)
+
+    pub agreed : (m : Module) (s : State)
+        → Does pose c m s
+        → (s.stack ≡ bit result ∷ []) × Shows c s.memory Pose.w w × Shows c s.memory Pose.out out
+    agreed m s does =
+        let source = left_in result refl in
+        (does.result ∙ ap (λ b. bit b ∷ []) (sym long_enough),
+          shown Pose.w w gives.w-length s source.0 (λ j. does.holds Pose.w_array j (member pose.arrays 5 _ refl)),
+          shown Pose.out out gives.out-length s source.1 (λ j. does.holds Pose.out_array j (member pose.arrays 6 _ refl)))
+
+pub joined : (name bytes : List ℕ) → Same pose name bytes → SameAsFrame name bytes
+joined name bytes same = record {
+  it = same.it;
+  decodes = same.decodes;
+  closed = same.closed;
+  typed = same.typed;
+  ends = λ c named proper.
+      let done = same.answers c named proper in
+      (done.0, done.1, done.2, record {
+        answer = λ result w out gives. agreed c proper result w out gives same.it done.1 done.3;
+        others = done.3.others;
+        globals = done.3.globals;
+      });
+}

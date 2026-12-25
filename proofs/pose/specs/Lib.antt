@@ -1,0 +1,15 @@
+-- One finished module: what it means that it does the same as its source. docs/ONE-MODULE.md begins with these three.
+pub mod Wasm
+pub mod Decode
+pub mod Same
+pub mod Together
+pub mod Sound
+-- The plan that both are compared with, the checker, and the module's bytes. No reader has to believe these.
+pub mod Plan
+pub mod Pose
+pub mod Source
+pub mod Check
+pub mod PlainModule
+pub mod VectorModule
+pub mod ModulesSame
+pub mod Lemmas

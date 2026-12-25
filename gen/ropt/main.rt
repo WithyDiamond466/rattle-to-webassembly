@@ -1,0 +1,247 @@
+//! Runs the compiler's own O3 optimizer over a program's MIR, and writes the result as MIR for `rwasm`
+//! and `rinterp`. UNPROVED here: the optimizer has a theorem in the compiler's build, but not in ours.
+//!
+//! `--small` keeps nearly every call, so that a test meets more of them.
+//!
+//! `--plain FILE` also writes what the program reaches, not optimized, for `rinterp`.
+//!
+//!     ropt [--small] [--plain FILE] [--verified FILE] OUTPUT.rtm CRATE NAME[,NAME].. OWN.bodies LIBRARY.rtb..
+//!
+//! `--verified` names what `rattle verdict --mir` wrote, and takes the place of the libraries. Each function then comes
+//! from the MIR that the verdict is about, and the program names those that it reaches and that aren't in there.
+
+#![targets("x86_64-linux")]
+
+use base::{IdVec, ItemId, Name};
+use codegen::Unit;
+use limits::CompilationConfig;
+use mir::{PackedDeclaration, PackedFunction};
+use mir_library::{Bodies, Library, Source, Visible};
+use mir_optimizer::{Budget, Outgrown};
+use object::Rope;
+use pool::Pool;
+use profile::Profile;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+#[unconfined]
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = run(&words) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+#[unconfined]
+fn read(path: &str) -> Result<Bodies, String> {
+    let Ok(mut file) = std::fs::read(path) else {
+        return Err(format!("error: can't read {path}"));
+    };
+    if let Some(len) = mir_library::without_directory(&file) {
+        file.truncate(len);
+    }
+    let Some(start) = rtm::payload_start(&file, b" bodies\n") else {
+        return Err(format!("error: {path} isn't a file of bodies"));
+    };
+    match encoding::from_shared_bytes(&Arc::new(file), start) {
+        Ok(bodies) => Ok(bodies),
+        Err(_) => Err(format!("error: {path} doesn't read as bodies")),
+    }
+}
+
+/// A crate with a `main` also says which allocator the whole program has. Ours takes the place of that.
+#[unconfined]
+fn without_allocator(bodies: Bodies) -> Bodies {
+    let is_kept = |it: &mir_library::Defined| !it.name.as_str().starts_with("global::extern-");
+    if bodies.functions().iter().all(is_kept) {
+        return bodies;
+    }
+    let (roots, foreign) = (bodies.roots().to_vec(), bodies.foreign().to_vec());
+    let (mut functions, declarations) = bodies.into_items();
+    functions.retain(is_kept);
+    Bodies::with_foreign(functions, declarations, roots, foreign)
+}
+
+/// What `cli::mir_file` writes: the limits and `main`, then the verified crates, and the bodies that guide an optimizer.
+type MirFile = ((CompilationConfig, ItemId), (IdVec<(), Unit>, Rope));
+
+/// The verified crates as bodies. The guiding ones give only what the optimizer asks besides the code.
+#[unconfined]
+fn read_verified(path: &str) -> Result<(Vec<Bodies>, HashSet<ItemId>), String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Err(format!("error: can't read {path}"));
+    };
+    let Ok(file) = encoding::from_bytes::<MirFile>(&bytes) else {
+        return Err(format!("error: {path} isn't a file of verified MIR"));
+    };
+    let ((_, _), (units, hints)) = file;
+    let Ok(hints) = encoding::list_from_bytes::<Bodies>(hints.to_vec().as_slice()) else {
+        return Err(format!("error: {path} has damaged bodies"));
+    };
+    let (mut functions, mut declarations) = (HashMap::new(), HashMap::new());
+    for unit in units.as_slice() {
+        for it in unit.functions() {
+            functions.insert(it.id(), it.item());
+        }
+        for it in unit.declarations() {
+            declarations.insert(it.id(), it.item());
+        }
+    }
+    let (mut crates, mut verified, mut differ) = (Vec::new(), HashSet::new(), 0usize);
+    for bodies in hints {
+        let (mut own, mut declared) = bodies.into_items();
+        for it in &mut own {
+            if let Some(function) = functions.get(&it.id)
+                && let Some(source) = &it.source
+            {
+                if !source.function.is_same(function) {
+                    differ += 1;
+                }
+                let hint = source.summary.hint;
+                it.source = Some(Source::new((*function).clone(), hint));
+                verified.insert(it.id);
+            }
+        }
+        for it in &mut declared {
+            if let Some(declaration) = declarations.get(&it.id) {
+                it.declaration = (*declaration).clone();
+                verified.insert(it.id);
+            }
+        }
+        crates.push(Bodies::new(own, declared, Vec::new()));
+    }
+    println!("{} functions in the verdict; {} differ from the bodies beside them", functions.len(), differ);
+    Ok((crates, verified))
+}
+
+#[unconfined]
+fn run(all: &[String]) -> Result<(), String> {
+    let is_small = all.first().is_some_and(|word| word.as_str() == "--small");
+    let words = if is_small { &all[1..] } else { all };
+    let with_plain = words.len() > 1 && words[0].as_str() == "--plain";
+    let plain = if with_plain { Some(&words[1]) } else { None };
+    let words = if with_plain { &words[2..] } else { words };
+    let with_verdict = words.len() > 1 && words[0].as_str() == "--verified";
+    let verdict = if with_verdict { Some(&words[1]) } else { None };
+    let words = if with_verdict { &words[2..] } else { words };
+    let mut budget = Budget::large();
+    if is_small {
+        (budget.inlining_fuel, budget.tiny_size, budget.hot_size) = (0, 0, 0);
+    }
+    if words.len() < 4 {
+        return Err(String::from("usage: ropt OUTPUT.rtm CRATE NAME[,NAME].. OWN.bodies LIBRARY.rtb.."));
+    }
+    let (mut crates, verified) = match verdict {
+        Some(path) => read_verified(path)?,
+        None => (Vec::new(), HashSet::new()),
+    };
+    for path in &words[3..] {
+        crates.push(read(path)?);
+    }
+    if verdict.is_none() && !crates.is_empty() {
+        let own = crates.remove(0);
+        crates.insert(0, without_allocator(own));
+    }
+    let mut roots = Vec::new();
+    for name in words[2].split(',') {
+        roots.push(ItemId::root(&words[1]).child(name));
+    }
+    let program = match Bodies::program(crates, roots.clone()) {
+        Ok(program) => program,
+        Err(name) => return Err(format!("error: two items have the id of `{}`", name.as_str())),
+    };
+
+    if let Some(path) = plain {
+        write_plain(path, &program, program.reached(roots.clone(), Visible::All))?;
+    }
+    if verdict.is_some() {
+        // `program` also has each static of the library, and what those reach.
+        let (mut count, reached) = (0usize, program.reached(roots, Visible::All));
+        for it in program.functions() {
+            if !reached.contains(&it.id) {
+                continue;
+            }
+            if verified.contains(&it.id) {
+                count += 1;
+            } else {
+                println!("not in the verdict: {}", it.name.as_str());
+            }
+        }
+        for it in program.declarations() {
+            if reached.contains(&it.id) && !verified.contains(&it.id) {
+                println!("not in the verdict: {}", it.name.as_str());
+            }
+        }
+        println!("{count} functions reached are from the verdict");
+    }
+
+    let limits = CompilationConfig::default();
+    let programs = vec![program];
+    let library = Library::new(&programs, limits);
+    let (lent, pool) = (library.lend(), Pool::new(8));
+    let (profile, outgrown) = (Profile::none(), Outgrown::none());
+    let rewrite = mir_optimizer::rewrite_by(
+        ItemId::root(&words[1]), &programs[0], lent, lent, budget, &profile, &outgrown, &pool,
+    );
+
+    let mut functions: Vec<(ItemId, (Name, PackedFunction))> = Vec::new();
+    let mut declarations: Vec<(ItemId, (Name, PackedDeclaration))> = Vec::new();
+    let mut changed = HashSet::new();
+    for it in rewrite.changed() {
+        changed.insert(it.id());
+        functions.push((it.id(), (it.name().clone(), it.item().clone())));
+    }
+    for it in programs[0].functions() {
+        if let Some(source) = &it.source
+            && !changed.contains(&it.id)
+        {
+            functions.push((it.id, (it.name.clone(), source.function.clone())));
+        }
+    }
+    for it in programs[0].declarations() {
+        declarations.push((it.id, (it.name.clone(), it.declaration.clone())));
+    }
+    for it in rewrite.declarations() {
+        declarations.push((it.id(), (it.name().clone(), it.item().clone())));
+    }
+    println!("{} functions, {} rewritten, {} declarations", functions.len(), rewrite.changed().len(), declarations.len());
+    let mut exposed = Vec::new();
+    for it in rewrite.exposed() {
+        exposed.push((it.id(), (it.name().clone(), it.item().clone())));
+    }
+    let mut foreign = programs[0].foreign().to_vec();
+    // The functions that call an `extern "C" fn` have adapters too, which no crate lists.
+    for it in programs[0].functions() {
+        if it.name.as_str().rsplit("::").next().is_some_and(|last| last.starts_with("call-")) {
+            foreign.push(Name::new(&format!("{}::adapter", it.name.as_str())));
+        }
+    }
+    write(words[0].as_str(), &rtm::encode(functions, declarations, (exposed, foreign)))
+}
+
+#[unconfined]
+fn write_plain(path: &str, program: &Bodies, reached: HashSet<ItemId>) -> Result<(), String> {
+    let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    for it in program.functions() {
+        if let Some(source) = &it.source
+            && reached.contains(&it.id)
+        {
+            functions.push((it.id, (it.name.clone(), source.function.clone())));
+        }
+    }
+    for it in program.declarations() {
+        if reached.contains(&it.id) {
+            declarations.push((it.id, (it.name.clone(), it.declaration.clone())));
+        }
+    }
+    write(path, &rtm::encode(functions, declarations, (Vec::new(), Vec::new())))
+}
+
+#[unconfined]
+fn write(path: &str, file: &[u8]) -> Result<(), String> {
+    match std::fs::write(path, file) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(format!("error: can't write {path}")),
+    }
+}

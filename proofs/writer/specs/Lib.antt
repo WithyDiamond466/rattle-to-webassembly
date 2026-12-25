@@ -1,0 +1,69 @@
+-- The numbers of WebAssembly's binary format, as its specification defines them (5.2.2, Integers): what a byte or more mean.
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], drop, leb, length, pos, take, ℤ, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌
+from native.Bool use ltb
+from std.Bool use cond
+
+abbrev pub Reader : Type 0 → Type 0
+Reader A = List ℕ → Option (A × List ℕ)
+
+-- One more byte, the lowest seven bits, before a number that was read.
+abbrev pub more : ℕ → Option (ℕ × List ℕ) → Option (ℕ × List ℕ)
+more _ None = None
+more byte (Some (number , rest)) = Some ((byte - 128) + 128 * number , rest)
+
+-- A byte below 128 is the last. Gives the number, and the bytes after it.
+abbrev pub unsigned : List ℕ → Option (ℕ × List ℕ)
+unsigned [] = None
+unsigned (byte ∷ rest) = cond (ltb byte 128) (Some (byte , rest)) (more byte (unsigned rest))
+
+-- The same for numbers with a sign, whose last byte is below zero from 64 on.
+abbrev pub more_signed : ℕ → Option (ℤ × List ℕ) → Option (ℤ × List ℕ)
+more_signed _ None = None
+more_signed byte (Some (number , rest)) = Some (pos (byte - 128) +ℤ pos 128 *ℤ number , rest)
+
+abbrev pub signed : List ℕ → Option (ℤ × List ℕ)
+signed [] = None
+signed (byte ∷ rest) =
+    cond (ltb byte 128) (Some (cond (ltb byte 64) (pos byte) (pos byte -ℤ pos 128) , rest)) (more_signed byte (signed rest))
+
+-- Bytes after their count, and a section: its number, and its bytes after their count.
+abbrev pub counted : Option (ℕ × List ℕ) → Option (List ℕ × List ℕ)
+counted None = None
+counted (Some (count , rest)) = cond (leb count (length rest)) (Some (take count rest , drop count rest)) None
+
+abbrev pub sized : List ℕ → Option (List ℕ × List ℕ)
+sized bytes = counted (unsigned bytes)
+
+abbrev pub numbered : ℕ → Option (List ℕ × List ℕ) → Option ((ℕ × List ℕ) × List ℕ)
+numbered _ None = None
+numbered id (Some (bytes , rest)) = Some ((id , bytes) , rest)
+
+abbrev pub section : List ℕ → Option ((ℕ × List ℕ) × List ℕ)
+section [] = None
+section (id ∷ rest) = numbered id (sized rest)
+
+-- `new` is `old` and some bytes. Whatever comes after those, they read as `value`, and nothing after them is read.
+pub record Writes {A : Type 0} (read : Reader A) (value : A) (old new : List ℕ) : Type 0 where
+  pub written : List ℕ
+  pub appends : new ≡ old ++ written
+  pub reads_back : (rest : List ℕ) → read (written ++ rest) ≡ Some (value , rest)
+
+-- The same while the lower digits are written: a reader of the rest that finds `left` has found `value`.
+pub record Begins {A : Type 0} (read : Reader A) (value left : A) (old new : List ℕ) : Type 0 where
+  pub written : List ℕ
+  pub appends : new ≡ old ++ written
+  pub goes_on : (bytes rest : List ℕ) → read bytes ≡ Some (left , rest) → read (written ++ bytes) ≡ Some (value , rest)
+
+-- A number below 128^n takes at most n bytes. The format allows no more: 5 bytes for 32 bits, and 10 for 64.
+abbrev pub IsShort : (number : ℕ) (old new : List ℕ) → Type 0
+IsShort number old new = (n : ℕ) → 0 < n → number < 128 ^ n → length new ≤ length old + n
+
+-- The numbers with a sign that n + 1 bytes have room for.
+abbrev pub HasRoom : (n : ℕ) (number : ℤ) → Type 0
+HasRoom n number = (pos 0 ≤ℤ number +ℤ pos (64 * 128 ^ n)) × (number <ℤ pos (64 * 128 ^ n))
+
+abbrev pub IsShortSigned : (number : ℤ) (old new : List ℕ) → Type 0
+IsShortSigned number old new = (n : ℕ) → HasRoom n number → length new ≤ length old + n + 1

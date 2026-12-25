@@ -1,0 +1,256 @@
+-- The proof: if the checker says yes, the bytes are a module that does the job. The lemmas are in `Lemmas`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.pose.specs.Check use
+    Known, Lengths, Shape, accepts, accepts_function, arguments_down, begins, check, ended, finishes, get_function, jumped,
+    left, num, orderly, returned, right_answer, same_list, sealed, short, typed, walk
+from Rattle.pose.specs.Decode use decode
+from Rattle.pose.specs.Lemmas.Blocks use block-sound, call-sound, if_else-sound
+from Rattle.pose.specs.Lemmas.Loops use after-means, finished-after, loop-sound
+from Rattle.pose.specs.Lemmas.Memory use word-lt
+from Rattle.pose.specs.Lemmas.Moves use found
+from Rattle.pose.specs.Lemmas.Numbers use eq_of, eqb_yes
+from Rattle.pose.specs.Lemmas.Places use Setup, orderly-each, place_of
+from Rattle.pose.specs.Lemmas.Related use All, Ending, Long, Related, after, total
+from Rattle.pose.specs.Lemmas.Shapes use and_left, and_right, same_list-sound
+from Rattle.pose.specs.Lemmas.Steps use
+    Sound, binary-sound, br-sound, br_if-sound, const-sound, end-sound, global_get-sound, global_set-sound, load-sound,
+    local_get-sound, local_set-sound, local_tee-sound, return-sound, store-sound, unary-sound, v128_load-sound, v128_store-sound
+from Rattle.pose.specs.Plan use Arrays, Env, Job, Plan, lit, means
+from Rattle.pose.specs.Same use
+    Call, Does, Ends, Proper, Same, Typed, answer, env, exported, floats, starts
+from Rattle.pose.specs.Wasm use
+    Code, Function, Module, State, binary, bit, block, br, br_if, call, const, end, global_get, global_set, if_else,
+    load, local_get, local_set, local_tee, loop, return, store, unary, unreachable, v128_load, v128_store
+from RattleFloats.Rounds use Float-set
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, take, take-suc, take_of_length-le
+from native.Nat use ℕ_set
+from std.Bool use false, not, true, ◌&&◌, ◌||◌
+from std.List use List, Memᴰ, [], reverse, reverse-append, ◌∷◌
+from std.Logic use ∥∥₁_elim
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (job : Job) (it : Call) (setup : Setup job it) (fs : List Function) where
+  -- The walk is right about all code.
+  pub walk-sound : (n : ℕ) (code : Code) → Sound job it setup fs n code
+  unfolding walk
+  walk-sound zero code = λ _ _ _ _ _ h _. absurd (grind_qf h)
+  walk-sound (suc n) end = end-sound job it setup fs n
+  walk-sound (suc n) (unreachable _) = λ _ _ _ _ _ h _. absurd (grind_qf h)
+  walk-sound (suc n) (return rest) = return-sound job it setup fs n rest
+  walk-sound (suc n) (br l rest) = br-sound job it setup fs n l rest
+  walk-sound (suc n) (br_if l rest) = br_if-sound job it setup fs n l rest (walk-sound n rest)
+  walk-sound (suc n) (block body rest) = block-sound job it setup fs n body rest (walk-sound n body) (walk-sound n rest)
+  walk-sound (suc n) (loop body rest) = loop-sound job it setup fs n body rest (walk-sound n body) (walk-sound n rest)
+  walk-sound (suc n) (if_else first other rest) =
+      if_else-sound job it setup fs n first other rest (walk-sound n first) (walk-sound n other) (walk-sound n rest)
+  walk-sound (suc n) (call f rest) = call-sound job it setup fs n f rest (walk-sound n)
+  walk-sound (suc n) (local_get x rest) = local_get-sound job it setup fs n x rest (walk-sound n rest)
+  walk-sound (suc n) (local_set x rest) = local_set-sound job it setup fs n x rest (walk-sound n rest)
+  walk-sound (suc n) (local_tee x rest) = local_tee-sound job it setup fs n x rest (walk-sound n rest)
+  walk-sound (suc n) (global_get x rest) = global_get-sound job it setup fs n x rest (walk-sound n rest)
+  walk-sound (suc n) (global_set x rest) = global_set-sound job it setup fs n x rest (walk-sound n rest)
+  walk-sound (suc n) (const v rest) = const-sound job it setup fs n v rest (walk-sound n rest)
+  walk-sound (suc n) (load offset rest) = load-sound job it setup fs n offset rest (walk-sound n rest)
+  walk-sound (suc n) (store offset rest) = store-sound job it setup fs n offset rest (walk-sound n rest)
+  walk-sound (suc n) (v128_load offset rest) = v128_load-sound job it setup fs n offset rest (walk-sound n rest)
+  walk-sound (suc n) (v128_store offset rest) = v128_store-sound job it setup fs n offset rest (walk-sound n rest)
+  walk-sound (suc n) (unary op rest) = unary-sound job it setup fs n op rest (walk-sound n rest)
+  walk-sound (suc n) (binary op rest) = binary-sound job it setup fs n op rest (walk-sound n rest)
+
+-- ---- The start of the call
+
+there-get : (fs : List Function) (f : ℕ) (g : Function) → get_function fs f ≡ some g → get_elem? fs f ≡ some g
+unfolding get_function
+there-get [] f g h = absurd (grind_qf h)
+there-get (_ ∷ _) zero g h = h
+there-get (_ ∷ l) (suc f) g h = there-get l f g h
+
+arguments-All : (e : Env) (a : Arrays) (l : List ℕ) (n : ℕ)
+    → n ≤ length l
+    → ((x : ℕ) → e.vars x ≡ get_or l x 0)
+    → All e a (arguments_down n) (reverse (take n l))
+unfolding arguments_down
+arguments-All e a l zero h same = tt
+arguments-All e a l (suc n) h same =
+    let last : reverse (take (suc n) l) ≡ get_or l n 0 ∷ reverse (take n l) =
+      ap reverse (take-suc l n 0 (omega h)) ∙ reverse-append (take n l) (get_or l n 0 ∷ []) in
+    rw last (omega (same n), arguments-All e a l n (omega h) same)
+
+sealed-sound : (mutable : List ℕ) (l : List (List ℕ × ℕ × ℕ))
+    → sealed mutable l ≡ true
+    → (x : List ℕ × ℕ × ℕ)
+    → Memᴰ x l
+    → x.1 ≡ 3
+    → get_or mutable x.2 0 ≡ 0
+unfolding sealed
+sealed-sound mutable [] h x d is = elim d [ ]
+sealed-sound mutable (y ∷ l) h x (Memᴰ.head e) is =
+    let mine : (not (eqb y.1 3) || eqb (get_or mutable y.2 0) 0) ≡ true = and_left _ (sealed mutable l) h in
+    let three : eqb y.1 3 ≡ true = eqb_yes y.1 3 (sym (ap (λ (z : List ℕ × ℕ × ℕ). z.1) e) ∙ is) in
+    ap (λ (z : List ℕ × ℕ × ℕ). get_or mutable z.2 0) e ∙ eq_of (get_or mutable y.2 0) 0 (grind (mine, three))
+sealed-sound mutable (y ∷ l) h x (Memᴰ.tail d) is = sealed-sound mutable l (and_right (not (eqb y.1 3) || eqb (get_or mutable y.2 0) 0) _ h) x d is
+
+mod _ (job : Job) (m : Module) (c : Call) (proper : Proper job c)
+    (ordered : orderly (length job.takes) job.wholes job.arrays ≡ true) where
+  setup : Setup job c
+  setup = record { proper = proper; ordered = ordered; }
+
+  before : Arrays
+  before = floats c c.memory
+
+  final_is : total job c ≡ true → answer job c ≡ means (env job c) job.plan before
+  unfolding before
+  final_is h = rw h refl
+
+  untouched_is : total job c ≡ false → answer job c ≡ before
+  unfolding before
+  untouched_is h = rw h refl
+
+  at_first : Related job c (env job c) (answer job c) (begins job m) (starts m c)
+  unfolding begins before
+  at_first = record {
+    start = before;
+    now = before;
+    stack =
+      subst (λ (l : List ℕ). All (env job c) before (arguments_down (length job.takes)) (reverse l))
+        (take_of_length-le c.arguments (omega (proper.counted)))
+        (arguments-All (env job c) before c.arguments (length job.takes) (omega (proper.counted)) λ x. refl);
+    locals = tt;
+    globals = refl;
+    world = record {
+      near = record {
+        words = record { vars = proper.words; wholes = λ j. word-lt c.memory _ proper.bytes; };
+        vars = λ x h. refl;
+        reals = λ x. refl;
+        wholes = λ j. refl;
+      };
+      learned = tt;
+      long = (refl, λ i x h. (orderly-each (length job.takes) job.wholes job.arrays i x ordered h).1);
+      aim = λ h. after-means (env job c) job.plan before ∙ sym (final_is h);
+      still = λ h. sym (untouched_is h);
+      untouched = λ _ _. refl;
+      kept = record { bytes = proper.bytes; holds = λ i x h j less. refl; others = λ at h. refl; };
+    };
+  }
+
+  -- What the checker has asked of the end is what the claim says.
+  at_last : (s : Known) (st : State)
+      → Related job c (env job c) (answer job c) s st
+      → finishes m.globals ended s ≡ true
+      → Does job c m st
+  unfolding finishes right_answer
+  at_last s st r h =
+      let globals = same_list-sound m.globals s.globals (and_left (same_list m.globals s.globals) _ h) in
+      let (one, now) =
+        by_lengths s.lengths s.plan s.stack st.stack r.world.long r.stack r.start r.now
+          (λ t. r.world.aim t) (λ t. r.world.still t) (and_right (same_list m.globals s.globals) _ h) in
+      record {
+        result = one;
+        holds = λ x j mem less.
+          ∥∥₁_elim mem (Float-set _ _) λ d.
+            let (i, there) = place_of x job.arrays d in
+            r.world.kept.holds i x there j less ∙ ap (λ (a : Arrays). a x.address j) now;
+        others = r.world.kept.others;
+        globals = r.globals ∙ sym globals;
+      }
+    where
+      by_lengths : (lengths : Lengths) (plan : Plan) (l : List Shape) (l' : List ℕ)
+          → Long job c lengths
+          → {start : Arrays} → All (env job c) start l l'
+          → (start now : Arrays)
+          → (total job c ≡ true → after (env job c) plan start now ≡ answer job c)
+          → (total job c ≡ false → now ≡ answer job c)
+          → right_answer lengths plan l ≡ true
+          → (l' ≡ bit (total job c) ∷ []) × (now ≡ answer job c)
+      by_lengths short plan (num (lit r) ∷ []) (v ∷ []) long all start now aim still h =
+          (rw (long, all.0, eq_of r 0 h) refl, still long)
+      by_lengths (left []) plan (num (lit r) ∷ []) (v ∷ []) long all start now aim still h =
+          let one = eq_of r 1 (and_left (eqb r 1) _ h) in
+          let done = and_right (eqb r 1) _ h in
+          (rw (long.0, all.0, one) refl, sym (finished-after (env job c) plan start now done) ∙ aim long.0)
+      by_lengths short plan (num (lit r) ∷ []) [] long all start now aim still h = absurd all
+      by_lengths short plan (num (lit r) ∷ []) (_ ∷ _ ∷ _) long all start now aim still h = absurd all.1
+      by_lengths (left []) plan (num (lit r) ∷ []) [] long all start now aim still h = absurd all
+      by_lengths (left []) plan (num (lit r) ∷ []) (_ ∷ _ ∷ _) long all start now aim still h = absurd all.1
+      by_lengths _ plan _ _ long all start now aim still h = absurd (grind_qf h)
+
+  -- The exported function, called.
+  answered : (f : ℕ)
+      → exported m.exports c.name ≡ some f
+      → walk job m.functions 100000 (call f end) (begins job m) (finishes m.globals) ≡ true
+      → (steps : ℕ) × (s : State) × Ends m c steps s × Does job c m s
+  unfolding finishes
+  answered f is h =
+      by_exit (walk-sound job c setup m.functions 100000 (call f end) (env job c) (answer job c) (begins job m)
+        (finishes m.globals) (starts m c) h at_first)
+    where
+      by_exit : Ending job c m.functions (env job c) (answer job c) (call f end) (starts m c) (finishes m.globals)
+          → (steps : ℕ) × (s : State) × Ends m c steps s × Does job c m s
+      by_exit (record {
+            exit = ended; known = s; state = st; steps = steps; ends = ends; related = r; fine = fine
+          }) =
+          (steps, st, λ k late. rw is (ends k late), at_last s st r fine)
+      by_exit (record { exit = returned; fine = fine; .. }) = absurd (grind_qf fine)
+      by_exit (record { exit = jumped _; fine = fine; .. }) = absurd (grind_qf fine)
+
+typed-sound : (job : Job) (name : List ℕ) (m : Module) (f : ℕ)
+    → exported m.exports name ≡ some f
+    → typed job.takes (get_function m.functions f) ≡ true
+    → Typed job m name
+unfolding typed
+typed-sound job name m f is h = go (get_function m.functions f) refl h
+  where
+    go : (r : Option Function) → get_function m.functions f ≡ r → typed job.takes r ≡ true → Typed job m name
+    go none e h = absurd (grind_qf h)
+    go (some g) e h = record {
+      index = f;
+      function = g;
+      is_exported = is;
+      is_there = there-get m.functions f g e;
+      takes = same_list-sound g.takes job.takes (and_left (same_list g.takes job.takes) _ h);
+      gives = same_list-sound g.gives (0x7f ∷ []) (and_right (same_list g.takes job.takes) _ h);
+    }
+
+module-sound : (job : Job) (name bytes : List ℕ) (m : Module)
+    → decode bytes ≡ some m
+    → sealed m.mutable m.exports ≡ true
+    → orderly (length job.takes) job.wholes job.arrays ≡ true
+    → (r : Option ℕ)
+    → exported m.exports name ≡ r
+    → accepts_function job m r ≡ true
+    → Same job name bytes
+unfolding accepts_function
+module-sound job name bytes m decoded is_sealed ordered none is h = absurd (grind_qf h)
+module-sound job name bytes m decoded is_sealed ordered (some f) is h =
+    let types = and_left (typed job.takes (get_function m.functions f)) _ h in
+    let walked = and_right (typed job.takes (get_function m.functions f)) _ h in
+    record {
+      it = m;
+      decodes = decoded;
+      closed = λ x mem three.
+        ∥∥₁_elim mem (ℕ_set (get_or m.mutable x.2 0) 0) λ d. sealed-sound m.mutable m.exports is_sealed x d three;
+      typed = typed-sound job name m f is types;
+      answers = λ c named proper. answered job m c proper ordered f (ap (exported m.exports) named ∙ is) walked;
+    }
+
+accepts-sound : (job : Job) (name bytes : List ℕ) (m : Module)
+    → decode bytes ≡ some m
+    → accepts job name m ≡ true
+    → Same job name bytes
+unfolding accepts
+accepts-sound job name bytes m decoded h =
+    let closed = sealed m.mutable m.exports in
+    let ordered = orderly (length job.takes) job.wholes job.arrays in
+    let called = accepts_function job m (exported m.exports name) in
+    let first = and_left (closed && ordered) called h in
+    module-sound job name bytes m decoded (and_left closed ordered first) (and_right closed ordered first)
+      (exported m.exports name) refl (and_right (closed && ordered) called h)
+
+-- A yes is right.
+pub check-sound : (job : Job) (name bytes : List ℕ) → check job name bytes ≡ true → Same job name bytes
+unfolding check
+check-sound job name bytes h =
+    let (m, decoded, h) = found (decode bytes) (accepts job name) h in accepts-sound job name bytes m decoded h

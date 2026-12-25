@@ -1,0 +1,93 @@
+//! Prints functions of a `.rtm` file, for a reader.
+//!
+//!     rdump FILE.rtm PART..        each function whose name contains one of the parts
+
+#![targets("x86_64-linux")]
+
+use mir::{Body, Function, FunctionRef, Statement};
+use std::collections::HashMap;
+
+#[unconfined]
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let (functions, declarations) = match rtm::read(&words[0]) {
+        Ok(items) => items,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1)
+        }
+    };
+    let mut names = HashMap::new();
+    for (id, (name, _)) in &functions {
+        names.insert(id.to_bits(), String::from(name.as_str()));
+    }
+    for (id, (name, _)) in &declarations {
+        names.insert(id.to_bits(), String::from(name.as_str()));
+    }
+    for (_, (name, packed)) in &functions {
+        if words[1..].iter().any(|part| name.as_str().contains(part.as_str())) {
+            print!("{}", text(name.as_str(), &packed.get(), &names));
+        }
+    }
+    for (_, (name, packed)) in &declarations {
+        if words[1..].iter().any(|part| name.as_str() == part.as_str()) {
+            println!("{}: {:?}", name.as_str(), packed.get());
+        }
+    }
+}
+
+fn text(name: &str, function: &Function<'_>, names: &HashMap<u64, String>) -> String {
+    let mut out = format!("fn {name}\n  {:?}\n", function.generics);
+    let mut index = 0;
+    for ty in function.parameters.clone() {
+        out.push_str(&format!("  _{index}: {ty:?} (parameter)\n"));
+        index += 1;
+    }
+    for ty in function.variables.clone() {
+        out.push_str(&format!("  _{index}: {ty:?}\n"));
+        index += 1;
+    }
+    out.push_str(&format!("  -> {:?}\n", function.result));
+    body(function.body.clone(), 1, names, &mut out);
+    out
+}
+
+fn body(statements: Body<'_>, depth: usize, names: &HashMap<u64, String>, out: &mut String) {
+    let indent = "  ".repeat(depth);
+    for statement in statements {
+        match &statement {
+            Statement::Cond(test, yes, no) => {
+                out.push_str(&format!("{indent}if {test:?}\n"));
+                body(yes.clone(), depth + 1, names, out);
+                out.push_str(&format!("{indent}else\n"));
+                body(no.clone(), depth + 1, names, out);
+            }
+            Statement::Switch(test, arms, otherwise) => {
+                out.push_str(&format!("{indent}switch {test:?}\n"));
+                for arm in arms.clone() {
+                    out.push_str(&format!("{indent}{:?} =>\n", arm.keys));
+                    body(arm.body.clone(), depth + 1, names, out);
+                }
+                out.push_str(&format!("{indent}_ =>\n"));
+                body(otherwise.clone(), depth + 1, names, out);
+            }
+            Statement::Block(inner) => {
+                out.push_str(&format!("{indent}block\n"));
+                body(inner.clone(), depth + 1, names, out);
+            }
+            Statement::Loop(inner) => {
+                out.push_str(&format!("{indent}loop\n"));
+                body(inner.clone(), depth + 1, names, out);
+            }
+            Statement::WithStorage(local, ty, inner) => {
+                out.push_str(&format!("{indent}storage _{local}: {ty:?}\n"));
+                body(inner.clone(), depth + 1, names, out);
+            }
+            Statement::Call(local, FunctionRef::Function(id, arguments), operands) => {
+                let name = names.get(&id.to_bits()).map_or("?", |it| it.as_str());
+                out.push_str(&format!("{indent}_{local} = {name}<{arguments:?}>({operands:?})\n"));
+            }
+            other => out.push_str(&format!("{indent}{other:?}\n")),
+        }
+    }
+}

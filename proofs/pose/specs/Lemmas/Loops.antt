@@ -1,0 +1,296 @@
+-- A loop does all the turns of its plan.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.pose.specs.Check use
+    Known, Next, Shape, after_loop, closes, covers, ended, finished, guess, has, jumped, lacks, last_of, lasting, most,
+    none_of, opened, put_shape, returned, same_list, spared, turn_of, walk
+from Rattle.pose.specs.Lemmas.Blocks use follows, leaves, outside
+from Rattle.pose.specs.Lemmas.Numbers use by_test, count-lacks, eq_of, eqb_no, eqb_yes, ltb_yes
+from Rattle.pose.specs.Lemmas.Places use Setup, opened-total
+from Rattle.pose.specs.Lemmas.Related use All, Ending, Kept, Near, Related, after, total
+from Rattle.pose.specs.Lemmas.Shapes use
+    and_right, bind_again, covers-All, enter-All, lasting_facts-Facts, leave-All, same_list-sound
+from Rattle.pose.specs.Lemmas.Steps use Sound
+from Rattle.pose.specs.Lemmas.Terms use Agree, most-sound
+from Rattle.pose.specs.Plan use Arrays, Env, Job, Num, Plan, bind, count, done, each, lit, means, term, turns, write_all, writes
+from Rattle.pose.specs.Same use Call
+from Rattle.pose.specs.Wasm use Code, Function, State, jumps, loop, run, with_stack
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A kernel that begins now does all of its plan.
+pub after-means : (env : Env) (p : Plan) (a : Arrays) → after env p a a ≡ means env p a
+unfolding means
+after-means env done a = refl
+after-means env (each _ _ _ _) a = refl
+after-means env (writes _ _) a = refl
+
+pub finished-means : (env : Env) (p : Plan) (a : Arrays) → finished p ≡ true → means env p a ≡ a
+unfolding finished means write_all
+finished-means env done a h = refl
+finished-means env (each _ _ _ _) a h = absurd (grind_qf h)
+finished-means env (writes [] rest) a h = finished-means env rest a h
+finished-means env (writes (_ ∷ _) _) a h = absurd (grind_qf h)
+
+pub finished-after : (env : Env) (p : Plan) (a b : Arrays) → finished p ≡ true → after env p a b ≡ b
+unfolding finished write_all
+finished-after env done a b h = refl
+finished-after env (each _ _ _ _) a b h = absurd (grind_qf h)
+finished-after env (writes [] rest) a b h = finished-means env rest b h
+finished-after env (writes (_ ∷ _) _) a b h = absurd (grind_qf h)
+
+-- What the checker asks of a loop.
+pub record Asked (job : Job) (fs : List Function) (n : ℕ) (body rest : Code) (s : Known) (next : Next) (x : ℕ) (m : Num)
+    (first then : Plan) (guessed : List Shape) : Type 0 where
+  opens : opened s ≡ true
+  clean : same_list s.dirty [] ≡ true
+  free : lacks x m ≡ true
+  bound : most s.facts m < 2 ^ 32
+  new : length job.takes ≤ x
+  start : covers (map (put_shape x (lit 0)) guessed) s.locals ≡ true
+  turn : walk job fs n body (turn_of s x m first guessed) (closes (spared first job.arrays) x guessed s.globals) ≡ true
+  last : walk job fs n body (last_of s x m then guessed)
+      (after_loop next λ s'. walk job fs n rest (record s' { stack = map (lasting []) s.stack }) next)
+    ≡ true
+
+none_of-sound : (kept dirty : List ℕ) (x : ℕ) → none_of kept dirty ≡ true → has kept x ≡ true → has dirty x ≡ false
+unfolding none_of has
+none_of-sound [] dirty x h there = absurd (grind_qf there)
+none_of-sound (y ∷ kept) dirty x h there =
+    by_test (eqb y x)
+      (λ yes.
+        let clean : has dirty y ≡ false = grind h in
+        subst (λ (z : ℕ). has dirty z ≡ false) (eq_of y x yes) clean)
+      λ no. none_of-sound kept dirty x (and_right (not (has dirty y)) _ h) (rw no at there)
+
+pub near_bind : (job : Job) (it : Call) (env : Env) (x v : ℕ)
+    → length job.takes ≤ x
+    → v < 2 ^ 32
+    → Near job it env
+    → Near job it (bind x v env)
+near_bind job it env x v new small near = record {
+  words = record { vars = λ y. go (eqb y x) (near.words.vars y); wholes = near.words.wholes; };
+  vars = λ y known. rw (eqb_no y x omega) (near.vars y known);
+  reals = near.reals;
+  wholes = near.wholes;
+}
+  where
+    go : (c : Bool) {w : ℕ} → w < 2 ^ 32 → cond c v w < 2 ^ 32
+    go true _ = small
+    go false h = h
+
+mod _
+    (job : Job) (it : Call) (setup : Setup job it) (fs : List Function) (n : ℕ) (body rest : Code)
+    (ih : Sound job it setup fs n body) (ih' : Sound job it setup fs n rest)
+    (env : Env) (final : Arrays) (s : Known) (next : Next) (st : State)
+    (x : ℕ) (m : Num) (first then : Plan) (g : List Shape)
+    (asked : Asked job fs n body rest s next x m first then (map (lasting (spared first job.arrays)) g))
+    (r : Related job it env final s st)
+    (planned : s.plan ≡ each x m first then) where
+  -- The arrays that no turn writes.
+  abbrev kept : List ℕ
+  kept = spared first job.arrays
+
+  -- The arrays at the start of turn i.
+  arrays : ℕ → Arrays
+  arrays i = turns i (λ i. means (bind x i env) first) r.now
+
+  -- What is so at the start of turn i.
+  record Turn (i : ℕ) (st' : State) : Type 0 where
+    locals : All (bind x i env) (arrays i) (map (lasting kept) g) st'.locals
+    globals : st'.globals ≡ s.globals
+    kept : Kept job it (arrays i) st'.memory
+
+  all_long : total job it ≡ true
+  all_long = opened-total job it setup s asked.opens r.world.long
+
+  bounded : count env m < 2 ^ 32
+  bounded = omega (most-sound env r.start r.world.near.words s.facts m r.world.learned, asked.bound)
+
+  all_same : (y : ℕ) → r.start y ≡ r.now y
+  unfolding has
+  all_same y = r.world.untouched y (rw (same_list-sound s.dirty [] asked.clean) refl)
+
+  begins_turn : Turn 0 st
+  unfolding arrays turns
+  begins_turn = record {
+    locals =
+      enter-All env r.start r.now kept x (lit 0) (λ y _. all_same y) g st.locals
+        (covers-All env r.start _ _ _ asked.start r.locals);
+    globals = r.globals;
+    kept = r.world.kept;
+  }
+
+  one_turn : (i : ℕ) (st' : State)
+      → i < count env m
+      → Turn i st'
+      → (steps : ℕ)
+        × (st'' : State)
+        × ((k : ℕ) → steps ≤ k → run fs it.size k body (with_stack [] st') ≡ jumps zero st'')
+        × Turn (suc i) st''
+  unfolding arrays turns turn_of closes
+  one_turn i st' early t =
+      let env' = bind x i env in
+      let near = near_bind job it env x i asked.new (omega (early, bounded)) r.world.near in
+      let fact : ltb (1 * env'.vars x + 0) (count env' m) ≡ true =
+        rw (eqb_yes x x refl, count-lacks env x i m asked.free) (ltb_yes (1 * i + 0) (count env m) omega) in
+      let related : Related job it env' (arrays (suc i)) (turn_of s x m first (map (lasting kept) g)) (with_stack [] st') = record {
+          start = arrays i;
+          now = arrays i;
+          stack = tt;
+          locals = t.locals;
+          globals = t.globals;
+          world = record {
+            near = near;
+            learned = (fact, (lasting_facts-Facts env r.start (arrays i) x i s.facts r.world.learned).1);
+            long = r.world.long;
+            aim = λ _. after-means env' first (arrays i);
+            still = λ no. absurd (grind (no, all_long));
+            untouched = λ _ _. refl;
+            kept = t.kept;
+          };
+        } in
+      ended_turn (ih env' (arrays (suc i)) _ _ _ asked.turn related)
+    where
+      ended_turn : Ending job it fs (bind x i env) (arrays (suc i)) body (with_stack [] st')
+            (closes kept x (map (lasting kept) g) s.globals)
+          → (steps : ℕ)
+            × (st'' : State)
+            × ((k : ℕ) → steps ≤ k → run fs it.size k body (with_stack [] st') ≡ jumps zero st'')
+            × Turn (suc i) st''
+      ended_turn (record {
+            exit = jumped zero; known = s'; state = st''; steps = steps; ends = ends; related = r'; fine = fine
+          }) =
+          let env' = bind x i env in
+          let next_x : Num = term 1 x (lit 1) in
+          let fine : (finished s'.plan
+                && none_of kept s'.dirty
+                && covers (map (put_shape x next_x) (map (lasting kept) g)) s'.locals
+                && same_list s.globals s'.globals) ≡ true =
+            fine in
+          let done : finished s'.plan ≡ true = grind fine in
+          let covered : covers (map (put_shape x next_x) (map (lasting kept) g)) s'.locals ≡ true = grind fine in
+          let same : same_list s.globals s'.globals ≡ true = grind fine in
+          let arrived : r'.now ≡ arrays (suc i) =
+            sym (finished-after env' s'.plan r'.start r'.now done) ∙ r'.world.aim all_long in
+          let spotless : none_of kept s'.dirty ≡ true = grind fine in
+          let unchanged : Agree kept r'.start (arrays (suc i)) =
+            λ y h. r'.world.untouched y (none_of-sound kept s'.dirty y spotless h) ∙ ap (λ (a : Arrays). a y) arrived in
+          let counted : count env' next_x ≡ suc i = rw (eqb_yes x x refl) omega in
+          let env_is : bind x (count env' next_x) env' ≡ bind x (suc i) env =
+            ap (λ (v : ℕ). bind x v env') counted ∙ bind_again env x i (suc i) in
+          (steps, st'', ends, record {
+            locals =
+              subst (λ (e : Env). All e (arrays (suc i)) (map (lasting kept) g) st''.locals) env_is
+                (enter-All env' r'.start (arrays (suc i)) kept x next_x unchanged g st''.locals
+                  (covers-All env' r'.start _ _ _ covered r'.locals));
+            globals = r'.globals ∙ sym (same_list-sound s.globals s'.globals same);
+            kept = subst (λ (a : Arrays). Kept job it a st''.memory) arrived r'.world.kept;
+          })
+      ended_turn (record { exit = jumped (suc _); fine = fine; .. }) = absurd (grind_qf fine)
+      ended_turn (record { exit = ended; fine = fine; .. }) = absurd (grind_qf fine)
+      ended_turn (record { exit = returned; fine = fine; .. }) = absurd (grind_qf fine)
+
+  arrives : total job it ≡ true → means env then (arrays (count env m)) ≡ final
+  unfolding arrays means
+  arrives t = subst (λ (p : Plan). after env p r.start r.now ≡ final) planned (r.world.aim t)
+
+  last_turn : (st' : State)
+      → Turn (count env m) st'
+      → Ending job it fs env final (loop body rest) (with_stack st.stack st') next
+  unfolding last_of after_loop run
+  last_turn st' t =
+      let related : Related job it env final (last_of s x m then (map (lasting kept) g)) (with_stack [] st') = record {
+          start = arrays (count env m);
+          now = arrays (count env m);
+          stack = tt;
+          locals = leave-All env (arrays (count env m)) (arrays (count env m)) kept x m (λ _ _. refl) g st'.locals t.locals;
+          globals = t.globals;
+          world = record {
+            near = r.world.near;
+            learned = (lasting_facts-Facts env r.start (arrays (count env m)) x 0 s.facts r.world.learned).0;
+            long = r.world.long;
+            aim = λ t. after-means env then (arrays (count env m)) ∙ arrives t;
+            still = λ no. absurd (grind (no, all_long));
+            untouched = λ _ _. refl;
+            kept = t.kept;
+          };
+        } in
+      by_exit (ih env final _ _ _ asked.last related)
+    where
+      go : Known → Bool
+      go s' = walk job fs n rest (record s' { stack = map (lasting []) s.stack }) next
+      by_exit : Ending job it fs env final body (with_stack [] st') (after_loop next go)
+          → Ending job it fs env final (loop body rest) (with_stack st.stack st') next
+      by_exit (record {
+            exit = ended; known = s'; state = st''; steps = steps; ends = ends; related = r'; fine = fine
+          }) =
+          follows job it setup fs steps (λ k h. rw (ends k h) refl)
+            (ih' env final _ next _ fine (outside job it setup fs s.stack st.stack s' st'' r.stack r'))
+      by_exit (record { exit = jumped zero; fine = fine; .. }) = absurd (grind_qf fine)
+      by_exit (record {
+            exit = jumped (suc l); known = s'; state = st''; steps = steps; ends = ends; related = r'; fine = fine
+          }) =
+          leaves job it setup fs steps (jumped l) s' (λ k h. rw (ends k h) refl) r' fine
+      by_exit (record {
+            exit = returned; known = s'; state = st''; steps = steps; ends = ends; related = r'; fine = fine
+          }) =
+          leaves job it setup fs steps returned s' (λ k h. rw (ends k h) refl) r' fine
+
+  all_turns : (left i : ℕ) (st' : State)
+      → i + left ≡ count env m
+      → Turn i st'
+      → Ending job it fs env final (loop body rest) (with_stack st.stack st') next
+  unfolding run
+  all_turns zero i st' sum t = last_turn st' (subst (λ i. Turn i st') (omega sum) t)
+  all_turns (suc left) i st' sum t =
+      let (steps, st'', ends, t') = one_turn i st' (omega sum) t in
+      follows job it setup fs steps (λ k h. rw (ends k h) refl) (all_turns left (suc i) st'' (omega sum) t')
+
+  pub loop_ends : Ending job it fs env final (loop body rest) st next
+  loop_ends = all_turns (count env m) 0 st omega begins_turn
+
+pub loop-sound : (job : Job) (it : Call) (setup : Setup job it) (fs : List Function) (n : ℕ) (body rest : Code)
+    → Sound job it setup fs n body
+    → Sound job it setup fs n rest
+    → Sound job it setup fs (suc n) (loop body rest)
+unfolding walk
+loop-sound job it setup fs n body rest ih ih' env final s next st h r = go s.plan refl h
+  where
+    parts : (x : ℕ) (m : Num) (first then : Plan) → Bool
+    parts x m first then =
+        let guessed = map (lasting (spared first job.arrays)) (guess x body s.locals) in
+        opened s
+        && same_list s.dirty []
+        && lacks x m
+        && ltb (most s.facts m) (2 ^ 32)
+        && leb (length job.takes) x
+        && covers (map (put_shape x (lit 0)) guessed) s.locals
+        && walk job fs n body (turn_of s x m first guessed) (closes (spared first job.arrays) x guessed s.globals)
+        && walk job fs n body (last_of s x m then guessed)
+          (after_loop next λ s'. walk job fs n rest (record s' { stack = map (lasting []) s.stack }) next)
+    asked : (x : ℕ) (m : Num) (first then : Plan)
+        → parts x m first then ≡ true
+        → Asked job fs n body rest s next x m first then (map (lasting (spared first job.arrays)) (guess x body s.locals))
+    asked x m first then h = record {
+      opens = grind h;
+      clean = grind h;
+      free = grind h;
+      bound = grind h;
+      new = grind h;
+      start = grind h;
+      turn = grind h;
+      last = grind h;
+    }
+    go : (p : Plan)
+        → s.plan ≡ p
+        → elim p as (λ _. Bool) [ each x m first then ↦ parts x m first then | _ ↦ false ] ≡ true
+        → Ending job it fs env final (loop body rest) st next
+    go (each x m first then) planned h =
+        loop_ends job it setup fs n body rest ih ih' env final s next st x m first then (guess x body s.locals)
+          (asked x m first then h) r planned
+    go done planned h = absurd (grind_qf h)
+    go (writes _ _) planned h = absurd (grind_qf h)

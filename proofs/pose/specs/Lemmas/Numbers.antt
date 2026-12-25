@@ -1,0 +1,125 @@
+-- The checker's sums mean what they say.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.pose.specs.Check use
+    add, add_fetch, add_lit, add_term, lacks, put_num, quarter, same_num, scale
+from Rattle.pose.specs.Plan use Env, Num, bind, count, fetch, lit, term
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+pub by_test {ℓ} : {A : Type ℓ} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+by_test true first _ = first refl
+by_test false _ second = second refl
+
+pub le_of : (a b : ℕ) → leb a b ≡ true → a ≤ b
+le_of a b h = grind h
+
+pub gt_of : (a b : ℕ) → leb a b ≡ false → b < a
+gt_of a b h = grind h
+
+pub lt_of : (a b : ℕ) → ltb a b ≡ true → a < b
+lt_of a b h = grind h
+
+pub ge_of : (a b : ℕ) → ltb a b ≡ false → b ≤ a
+ge_of a b h = grind h
+
+pub leb_yes : (a b : ℕ) → a ≤ b → leb a b ≡ true
+leb_yes a b h = grind h
+
+pub leb_no : (a b : ℕ) → b < a → leb a b ≡ false
+leb_no a b h = grind h
+
+pub ltb_yes : (a b : ℕ) → a < b → ltb a b ≡ true
+ltb_yes a b h = grind h
+
+pub ltb_no : (a b : ℕ) → b ≤ a → ltb a b ≡ false
+ltb_no a b h = grind h
+
+pub eq_of : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+eq_of a b h = grind h
+
+pub ne_of : (a b : ℕ) → eqb a b ≡ false → a ≡ b → ⊥
+ne_of a b h e = grind (h, e)
+
+pub eqb_yes : (a b : ℕ) → a ≡ b → eqb a b ≡ true
+eqb_yes a b h = grind h
+
+pub eqb_no : (a b : ℕ) → (a ≡ b → ⊥) → eqb a b ≡ false
+eqb_no a b h = grind h
+
+pub some_same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+some_same h = cc h
+
+pub same_num-sound : (m n : Num) → same_num m n ≡ true → m ≡ n
+unfolding same_num
+same_num-sound (lit m) (lit n) h = grind h
+same_num-sound (term c x m) (term d y n) h = grind (h, same_num-sound m n)
+same_num-sound (fetch c i m) (fetch d j n) h = grind (h, same_num-sound i j, same_num-sound m n)
+same_num-sound (lit _) (term _ _ _) h = absurd (grind_qf h)
+same_num-sound (lit _) (fetch _ _ _) h = absurd (grind_qf h)
+same_num-sound (term _ _ _) (lit _) h = absurd (grind_qf h)
+same_num-sound (term _ _ _) (fetch _ _ _) h = absurd (grind_qf h)
+same_num-sound (fetch _ _ _) (lit _) h = absurd (grind_qf h)
+same_num-sound (fetch _ _ _) (term _ _ _) h = absurd (grind_qf h)
+
+mod _ (env : Env) where
+  pub count-add_lit : (k : ℕ) (n : Num) → count env (add_lit k n) ≡ count env n + k
+  unfolding add_lit
+  count-add_lit k (lit m) = refl
+  count-add_lit k (term c x n) = omega (count-add_lit k n)
+  count-add_lit k (fetch c i n) = omega (count-add_lit k n)
+
+  pub count-add_term : (c x : ℕ) (n : Num) → count env (add_term c x n) ≡ c * env.vars x + count env n
+  unfolding add_term
+  count-add_term c x (lit m) = refl
+  count-add_term c x (term d y n) = grind (count-add_term c x n)
+  count-add_term c x (fetch d j n) = refl
+
+  pub count-add_fetch : (c : ℕ) (i n : Num)
+      → count env (add_fetch c i n) ≡ c * env.wholes (count env i) + count env n
+  unfolding add_fetch
+  count-add_fetch c i (lit m) = refl
+  count-add_fetch c i (term d y n) = omega (count-add_fetch c i n)
+  count-add_fetch c i (fetch d j n) = go (same_num i j) refl (count-add_fetch c i n)
+    where
+      go : (b : Bool)
+          → same_num i j ≡ b
+          → count env (add_fetch c i n) ≡ c * env.wholes (count env i) + count env n
+          → count env (cond b (fetch (c + d) i n) (fetch d j (add_fetch c i n)))
+            ≡ c * env.wholes (count env i) + (d * env.wholes (count env j) + count env n)
+      go true h _ = rw (same_num-sound i j h) omega
+      go false h ih = omega ih
+
+  pub count-add : (m n : Num) → count env (add m n) ≡ count env m + count env n
+  unfolding add
+  count-add (lit k) n = omega (count-add_lit k n)
+  count-add (term c x m) n = omega (count-add_term c x (add m n), count-add m n)
+  count-add (fetch c i m) n = omega (count-add_fetch c i (add m n), count-add m n)
+
+  pub count-scale : (k : ℕ) (n : Num) → count env (scale k n) ≡ k * count env n
+  unfolding scale
+  count-scale k (lit m) = refl
+  count-scale k (term c x n) = omega (count-scale k n)
+  count-scale k (fetch c i n) = omega (count-scale k n)
+
+  pub count-quarter : (n q : Num) → quarter n ≡ some q → count env n ≡ 4 * count env q
+  unfolding quarter
+  count-quarter (lit m) q h = grind h
+  count-quarter (term c x n) q h = grind (h, count-quarter n)
+  count-quarter (fetch c i n) q h = grind (h, count-quarter n)
+
+  pub count-put :
+      (x : ℕ) (m n : Num) → count env (put_num x m n) ≡ count (bind x (count env m) env) n
+  unfolding put_num
+  count-put x m (lit k) = refl
+  count-put x m (term c y n) = grind (count-add (scale c m) (put_num x m n), count-scale c m, count-put x m n)
+  count-put x m (fetch c i n) = rw (count-put x m i, count-put x m n) refl
+
+  pub count-lacks :
+      (x v : ℕ) (n : Num) → lacks x n ≡ true → count (bind x v env) n ≡ count env n
+  unfolding lacks
+  count-lacks x v (lit k) h = refl
+  count-lacks x v (term c y n) h = grind (h, count-lacks x v n)
+  count-lacks x v (fetch c i n) h = grind (h, count-lacks x v i, count-lacks x v n)

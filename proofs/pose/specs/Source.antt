@@ -1,0 +1,102 @@
+-- What `plain::frame` and `simd::frame` promise: the numbers that the plan gives. The compiler proves it about the MIR
+-- that it verified.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌%◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.pose.specs.Plan use Arrays, Env, bind, means, turns
+from RattleIeee.Arithmetic use add, mul
+from RattleIeee.Float use Float, binary32, canonicalize
+from RattleIntegers.Integer use modulo, ℤ
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌↔◌
+from std.Option use some
+from std.Path use ◌≡◌
+use Rattle.pose.specs.Pose as Pose
+
+abbrev pub Reals : Type 0
+Reals = ℕ → Float
+
+-- An array of floats holds these, where all NaNs are one.
+abbrev pub Holds : List Float → Reals → Type 0
+Holds l x = (j : ℕ) (v : Float) → get_elem? l j ≡ some v → canonicalize v ≡ x j
+
+-- A matrix that has these for sure.
+abbrev pub Is : List Float → Reals → Type 0
+Is m x = (j : ℕ) → j < 16 → get_elem? m j ≡ some (x j)
+
+-- `x`, with `v` at one index.
+abbrev pub placed : (at : ℕ) → (v : Float) → Reals → Reals
+placed at v x = λ j. cond (eqb j at) v (x j)
+
+-- `x`, with `f 0` to `f (n - 1)` from `at` on.
+abbrev pub stored : ℕ → (at : ℕ) → (f x : Reals) → Reals
+stored zero at f x = x
+stored (suc n) at f x = placed (at + n) (f n) (stored n at f x)
+
+abbrev pub multiplied : (f g : Reals) → Reals
+multiplied f g n =
+    let r = n % 4 in let c = n / 4 * 4 in
+    add binary32
+      (add binary32
+        (add binary32 (mul binary32 (f r) (g c)) (mul binary32 (f (4 + r)) (g (c + 1))))
+        (mul binary32 (f (8 + r)) (g (c + 2))))
+      (mul binary32 (f (12 + r)) (g (c + 3)))
+
+-- ---- The arguments
+
+-- The arrays of floats are the plan's.
+pub record Held (a b p inv w out : List Float) (x : Arrays) : Type 0 where
+  pub a-held : Holds a (x Pose.a)
+  pub b-held : Holds b (x Pose.b)
+  pub p-held : Holds p (x Pose.p)
+  pub inv-held : Holds inv (x Pose.inv)
+  pub w-held : Holds w (x Pose.w)
+  pub out-held : Holds out (x Pose.out)
+
+-- So are the other arguments. The parents are read as 32 bits without a sign.
+pub record Given (parent : List ℤ) (t : Float) (solves : ℕ) (env : Env) : Type 0 where
+  pub parents : (j : ℕ) (n : ℤ) → get_elem? parent j ≡ some n → env.wholes j ≡ modulo n (2 ^ 32)
+  pub time : env.reals Pose.t ≡ t
+  pub times : env.vars Pose.solves ≡ solves
+
+-- ---- What the plan makes of the arrays on the way, after so many turns of each loop
+
+abbrev pub in_bone : Env → (e solve i : ℕ) → Env
+in_bone env e solve i = bind Pose.i i (bind Pose.solve solve (bind Pose.e e env))
+
+abbrev pub in_skin : Env → (e i : ℕ) → Env
+in_skin env e i = bind Pose.i i (bind Pose.e e env)
+
+mod _ (env : Env) (x : Arrays) where
+  abbrev pub bodies : ℕ → Arrays
+  bodies e = turns e (λ n. means (bind Pose.e n env) Pose.body) x
+
+  abbrev pub solved : (e solve : ℕ) → Arrays
+  solved e solve = turns solve (λ n. means (bind Pose.solve n (bind Pose.e e env)) Pose.bones) (bodies e)
+
+  abbrev pub posed : (e solve i : ℕ) → Arrays
+  posed e solve i = turns i (λ n. means (in_bone env e solve n) Pose.posed) (solved e solve)
+
+  abbrev pub covered : (e solves i : ℕ) → Arrays
+  covered e solves i = turns i (λ n. means (in_skin env e n) Pose.covered) (solved e solves)
+
+-- ---- The promise
+
+-- The answer is true if the arrays are long enough, and then `w` and `out` hold what the plan makes of all arrays. If it
+-- is false, they are as they were. That holds for whatever plan's arrays and arguments are the given ones.
+pub record Promise
+    (a b p : List Float) (parent : List ℤ) (inv w out : List Float) (t : Float) (solves : ℕ)
+    (result : Bool) (w' out' : List Float) : Type 0 where
+  pub fits : (result ≡ true)
+      ↔ (200 ≤ length a) × (200 ≤ length b) × (150 ≤ length p) × (50 ≤ length parent)
+        × (800 ≤ length inv) × (11200 ≤ length w) × (11200 ≤ length out)
+  pub w-length : length w' ≡ length w
+  pub out-length : length out' ≡ length out
+  pub does : result ≡ true
+      → (env : Env) (x : Arrays)
+      → Given parent (canonicalize t) solves env
+      → Held a b p inv w out x
+      → Held a b p inv w' out' (means env Pose.plan x)
+  pub leaves : result ≡ false → (w' ≡ w) × (out' ≡ out)

@@ -1,0 +1,16 @@
+//! A function that poses skeletons with 50 bones, plain and with vectors. The proof is about `plain::frame` and `simd::frame`.
+//! `main` only makes them part of a program, since a verdict is about a program.
+
+#![targets("x86_64-linux")]
+
+pub mod plain;
+pub mod simd;
+
+#[unconfined]
+fn main() {
+    let (a, b, p, parent) = ([0.5f32; 200], [0.5f32; 200], [0.0f32; 150], [-1i32; 50]);
+    let (inv, mut w, mut out) = ([0.0f32; 800], [0.0f32; 11200], [0.0f32; 11200]);
+    let plain = plain::frame(&a, &b, &p, &parent, &inv, &mut w, &mut out, 0.5, 4);
+    let simd = simd::frame(&a, &b, &p, &parent, &inv, &mut w, &mut out, 0.5, 4);
+    println!("{} {}", plain, simd);
+}

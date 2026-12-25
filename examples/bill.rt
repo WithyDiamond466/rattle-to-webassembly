@@ -1,0 +1,41 @@
+//! Adds up a bill. bill.html sends the text that was typed, and shows what the program prints.
+//! Each line has a name, how many, and the price of one.
+
+struct Item<'a> {
+    name: &'a str,
+    count: u32,
+    price: f64,
+}
+
+fn read(line: &str) -> Result<Item<'_>, String> {
+    let mut words = line.split_whitespace();
+    let (Some(name), Some(count), Some(price)) = (words.next(), words.next(), words.next()) else {
+        return Err(String::from("needs a name, how many, and a price"));
+    };
+    let count = count.parse().map_err(|error| format!("{count}: {error}"))?;
+    let price = price.parse().map_err(|error| format!("{price}: {error}"))?;
+    Ok(Item { name, count, price })
+}
+
+pub fn bill(text: &str) {
+    let mut total = 0.0;
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match read(line) {
+            Ok(Item { name, count, price }) => {
+                let sum = count as f64 * price;
+                total += sum;
+                println!("{name:<12}{count:>4} x{price:>9.2}{sum:>11.2}");
+            }
+            Err(message) => println!("line {}: {message}", index + 1),
+        }
+    }
+    println!("{:<27}{total:>11.2}", "total");
+}
+
+/// Room for text from JavaScript, which `bill` then reads. The page asks for it once.
+pub fn room(size: usize) -> *mut u8 {
+    vec![0; size].leak().as_mut_ptr()
+}

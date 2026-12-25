@@ -1,0 +1,10 @@
+#![targets("x86_64-linux")]
+
+mod writer;
+
+#[unconfined]
+fn main() {
+    let mut out = writer::Writer::new();
+    out.unsigned(624485);
+    std::println!("{}", out.bytes.len());
+}

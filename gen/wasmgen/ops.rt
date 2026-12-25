@@ -1,0 +1,494 @@
+//! The operators and casts on single values.
+
+use crate::ValType;
+use crate::function::{Builder, Outcome, Value, unsupported};
+use crate::graph::NodeId;
+use crate::numeric::{Int, Scalar};
+use mir::{BinaryOp, Mode, Rounding, Ty, UnaryOp, WideOp};
+
+const I32: ValType = ValType::I32;
+const I64: ValType = ValType::I64;
+
+impl<'q, 'l, 'a> Builder<'q, 'l, 'a> {
+    /// The number that the low bits of an `i32` are.
+    pub(crate) fn normal(&mut self, ty: Int, a: NodeId) -> NodeId {
+        if !ty.is_narrow() {
+            return a;
+        }
+        if ty.signed {
+            return self.graph.op1(if ty.width == 8 { 0xC0 } else { 0xC1 }, I32, a);
+        }
+        let mask = self.graph.i32((1 << ty.width) - 1);
+        self.graph.op2(0x71, I32, a, mask)
+    }
+
+    pub(crate) fn unary(&mut self, op: UnaryOp, ty: Scalar, a: NodeId) -> Outcome<NodeId> {
+        match ty {
+            Scalar::Int(ty) => self.int_unary(op, ty, a),
+            Scalar::F32 => self.float_unary(op, false, a),
+            Scalar::F64 => self.float_unary(op, true, a),
+            Scalar::Unit => unsupported(format!("{op:?} of ()")),
+        }
+    }
+
+    fn int_unary(&mut self, op: UnaryOp, ty: Int, a: NodeId) -> Outcome<NodeId> {
+        let held = ty.val_type();
+        let mask = if ty.is_narrow() { (1 << ty.width) - 1 } else { -1 };
+        Ok(match op {
+            UnaryOp::Not if ty.width == 1 => self.graph.op1(0x45, I32, a),
+            UnaryOp::Not if ty.is_wide() => {
+                let ones = self.graph.i64(-1);
+                self.graph.op2(0x85, I64, a, ones)
+            }
+            UnaryOp::Not => {
+                let ones = self.graph.i32(if ty.signed { -1 } else { mask });
+                self.graph.op2(0x73, I32, a, ones)
+            }
+            UnaryOp::Neg => {
+                let zero = self.int(ty, 0);
+                let code = self.either(ty, 0x6B, 0x7D);
+                let result = self.graph.op2(code, held, zero, a);
+                self.normal(ty, result)
+            }
+            UnaryOp::Abs(Mode::Strict | Mode::Wrapping) if ty.signed => {
+                // The sign in every bit, added and then taken out again by an exclusive or.
+                let by = self.int(ty, ty.val_type_bits() as u64 - 1);
+                let (shift, add, xor) = if ty.is_wide() { (0x87, 0x7C, 0x85) } else { (0x75, 0x6A, 0x73) };
+                let sign = self.graph.op2(shift, held, a, by);
+                let sum = self.graph.op2(add, held, a, sign);
+                let result = self.graph.op2(xor, held, sum, sign);
+                self.normal(ty, result)
+            }
+            UnaryOp::LeadingZeros | UnaryOp::TrailingZeros | UnaryOp::CountOnes => {
+                let mut bits = a;
+                if ty.is_narrow() && op == UnaryOp::TrailingZeros {
+                    let end = self.graph.i32(1 << ty.width);
+                    bits = self.graph.op2(0x72, I32, a, end);
+                } else if ty.is_narrow() {
+                    let mask = self.graph.i32(mask);
+                    bits = self.graph.op2(0x71, I32, a, mask);
+                }
+                let code = match op {
+                    UnaryOp::LeadingZeros => self.either(ty, 0x67, 0x79),
+                    UnaryOp::TrailingZeros => self.either(ty, 0x68, 0x7A),
+                    _ => self.either(ty, 0x69, 0x7B),
+                };
+                let count = self.graph.op1(code, held, bits);
+                if ty.is_narrow() && op == UnaryOp::LeadingZeros {
+                    let extra = self.graph.i32(32 - ty.width as i32);
+                    self.graph.op2(0x6B, I32, count, extra)
+                } else {
+                    count
+                }
+            }
+            UnaryOp::SwapBytes | UnaryOp::ReverseBits if ty.width >= 8 => {
+                // All 64 bits, and then the ones at the top.
+                let wide = if ty.is_wide() { a } else { self.graph.op1(0xAD, I64, a) };
+                let name = if op == UnaryOp::SwapBytes { "swap_bytes" } else { "reverse_bits" };
+                let turned = self.helper(name, vec![wide], I64);
+                if ty.is_wide() {
+                    return Ok(turned);
+                }
+                let by = self.graph.i64(64 - ty.width as i64);
+                let top = self.graph.op2(0x88, I64, turned, by);
+                let top = self.graph.op1(0xA7, I32, top);
+                self.normal(ty, top)
+            }
+            _ => return unsupported(format!("{op:?} of an integer")),
+        })
+    }
+
+    pub(crate) fn binary(
+        &mut self,
+        op: BinaryOp,
+        ty: Scalar,
+        a: NodeId,
+        b: NodeId,
+        count: Ty,
+    ) -> Outcome<NodeId> {
+        match ty {
+            Scalar::Int(ty) => self.int_binary(op, ty, a, b, count),
+            Scalar::F32 => self.float_binary(op, false, a, b),
+            Scalar::F64 => self.float_binary(op, true, a, b),
+            Scalar::Unit => unsupported(format!("{op:?} of ()")),
+        }
+    }
+
+    fn int_binary(
+        &mut self,
+        op: BinaryOp,
+        ty: Int,
+        a: NodeId,
+        b: NodeId,
+        count: Ty,
+    ) -> Outcome<NodeId> {
+        let held = ty.val_type();
+        // `strict` arithmetic is undefined where it would wrap, so it may wrap.
+        let (narrow, wide, may_overflow) = match op {
+            BinaryOp::Add(Mode::Strict | Mode::Wrapping) => (0x6A, 0x7C, true),
+            BinaryOp::Sub(Mode::Strict | Mode::Wrapping) => (0x6B, 0x7D, true),
+            BinaryOp::Mul(Mode::Strict | Mode::Wrapping) => (0x6C, 0x7E, true),
+            BinaryOp::BitAnd => (0x71, 0x83, false),
+            BinaryOp::BitOr => (0x72, 0x84, false),
+            BinaryOp::BitXor => (0x73, 0x85, false),
+            // `MIN % -1` is 0 in wasm, and `MIN / -1` traps.
+            BinaryOp::Rem(Mode::Strict | Mode::Wrapping) if ty.signed => (0x6F, 0x81, false),
+            BinaryOp::Rem(Mode::Strict | Mode::Wrapping) => (0x70, 0x82, false),
+            BinaryOp::Div(Mode::Strict | Mode::Wrapping) if !ty.signed => (0x6E, 0x80, false),
+            BinaryOp::Div(Mode::Strict | Mode::Wrapping) => {
+                return Ok(self.signed_divide(ty, a, b));
+            }
+            BinaryOp::Shl(Mode::Strict | Mode::Wrapping) => (0x74, 0x86, true),
+            BinaryOp::Shr(Mode::Strict | Mode::Wrapping) if ty.signed => (0x75, 0x87, false),
+            BinaryOp::Shr(Mode::Strict | Mode::Wrapping) => (0x76, 0x88, false),
+            BinaryOp::RotateLeft if !ty.is_narrow() => (0x77, 0x89, false),
+            BinaryOp::RotateRight if !ty.is_narrow() => (0x78, 0x8A, false),
+            BinaryOp::RotateLeft | BinaryOp::RotateRight => {
+                // Two shifts of the bits, without copies of the sign.
+                let bits = Int { width: ty.width, signed: false };
+                let whole = self.normal(bits, a);
+                let count = self.shift_count(ty, b, count)?;
+                let width = self.graph.i32(ty.width as i32);
+                let rest = self.graph.op2(0x6B, I32, width, count);
+                let is_left = op == BinaryOp::RotateLeft;
+                let (up, down) = if is_left { (count, rest) } else { (rest, count) };
+                let high = self.graph.op2(0x74, I32, whole, up);
+                let low = self.graph.op2(0x76, I32, whole, down);
+                let both = self.graph.op2(0x72, I32, high, low);
+                return Ok(self.normal(ty, both));
+            }
+            BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                let is_max = if let BinaryOp::Max(_) = op { true } else { false };
+                let test = self.int_test(if is_max { BinaryOp::Gt } else { BinaryOp::Lt }, ty, a, b)?;
+                return Ok(self.graph.select(a, b, test));
+            }
+            BinaryOp::ThreeWay => {
+                let above = self.int_test(BinaryOp::Gt, ty, a, b)?;
+                let below = self.int_test(BinaryOp::Lt, ty, a, b)?;
+                return Ok(self.graph.op2(0x6B, I32, above, below));
+            }
+            BinaryOp::Add(Mode::Saturating)
+            | BinaryOp::Sub(Mode::Saturating)
+            | BinaryOp::Mul(Mode::Saturating) => {
+                return self.clamped(op, ty, a, b);
+            }
+            _ => return self.int_test(op, ty, a, b),
+        };
+        let mut b = b;
+        if let BinaryOp::Shl(_) | BinaryOp::Shr(_) | BinaryOp::RotateLeft | BinaryOp::RotateRight = op {
+            b = self.shift_count(ty, b, count)?;
+        }
+        let code = self.either(ty, narrow, wide);
+        let result = self.graph.op2(code, held, a, b);
+        Ok(if may_overflow { self.normal(ty, result) } else { result })
+    }
+
+    pub(crate) fn int_test(&mut self, op: BinaryOp, ty: Int, a: NodeId, b: NodeId) -> Outcome<NodeId> {
+        let (narrow, wide) = match op {
+            BinaryOp::Eq => (0x46, 0x51),
+            BinaryOp::Ne => (0x47, 0x52),
+            BinaryOp::Lt if ty.signed => (0x48, 0x53),
+            BinaryOp::Lt => (0x49, 0x54),
+            BinaryOp::Gt if ty.signed => (0x4A, 0x55),
+            BinaryOp::Gt => (0x4B, 0x56),
+            BinaryOp::Le if ty.signed => (0x4C, 0x57),
+            BinaryOp::Le => (0x4D, 0x58),
+            BinaryOp::Ge if ty.signed => (0x4E, 0x59),
+            BinaryOp::Ge => (0x4F, 0x5A),
+            _ => return unsupported(format!("{op:?} of integers")),
+        };
+        let code = self.either(ty, narrow, wide);
+        Ok(self.graph.op2(code, I32, a, b))
+    }
+
+    fn clamped(&mut self, op: BinaryOp, ty: Int, a: NodeId, b: NodeId) -> Outcome<NodeId> {
+        let (code, wide) = match op {
+            BinaryOp::Add(_) => (0x7C, WideOp::OverflowingAdd),
+            BinaryOp::Sub(_) => (0x7D, WideOp::OverflowingSub),
+            _ => (0x7E, WideOp::OverflowingMul),
+        };
+        if !ty.is_wide() {
+            // The exact number fits in 64 bits.
+            let extend = if ty.signed { 0xAC } else { 0xAD };
+            let (x, y) = (self.graph.op1(extend, I64, a), self.graph.op1(extend, I64, b));
+            let exact = self.graph.op2(code, I64, x, y);
+            let (low, high) = if ty.signed {
+                (-(1i64 << (ty.width - 1)), (1i64 << (ty.width - 1)) - 1)
+            } else {
+                (0, (1i64 << ty.width) - 1)
+            };
+            let (low, high) = (self.graph.i64(low), self.graph.i64(high));
+            // Without signs, only a difference can be below zero, and a product may need all 64 bits.
+            let mut raised = exact;
+            if ty.signed || code == 0x7D {
+                let is_low = self.graph.op2(0x53, I32, exact, low);
+                raised = self.graph.select(low, exact, is_low);
+            }
+            let is_high = self.graph.op2(if ty.signed { 0x55 } else { 0x56 }, I32, raised, high);
+            let clamped = self.graph.select(high, raised, is_high);
+            return Ok(self.graph.op1(0xA7, I32, clamped));
+        }
+        let Value::Parts(parts) = self.wide(wide, ty, a, b)? else {
+            return Err(String::from("a pair isn't held as its parts"));
+        };
+        let end = if ty.signed {
+            // The exact number has the sign of `a`, or of the product.
+            let sign = if code == 0x7E { self.graph.op2(0x85, I64, a, b) } else { a };
+            let by = self.graph.i64(63);
+            let all = self.graph.op2(0x87, I64, sign, by);
+            let most = self.graph.i64(i64::MAX);
+            self.graph.op2(0x85, I64, all, most)
+        } else if code == 0x7D {
+            self.graph.i64(0)
+        } else {
+            self.graph.i64(-1)
+        };
+        Ok(self.graph.select(end, parts[0], parts[1]))
+    }
+
+    /// The count has a type of its own. Its low bits are the count modulo the width, which wasm takes
+    /// itself for 32 and 64.
+    fn shift_count(&mut self, ty: Int, count: NodeId, own: Ty) -> Outcome<NodeId> {
+        let Scalar::Int(own) = self.scalar_type(own)? else {
+            return unsupported(String::from("a shift by this type"));
+        };
+        let mut count = count;
+        if ty.is_wide() && !own.is_wide() {
+            count = self.graph.op1(0xAD, I64, count);
+        } else if !ty.is_wide() && own.is_wide() {
+            count = self.graph.op1(0xA7, I32, count);
+        }
+        if ty.is_narrow() {
+            let mask = self.graph.i32(ty.width as i32 - 1);
+            count = self.graph.op2(0x71, I32, count, mask);
+        }
+        Ok(count)
+    }
+
+    /// By -1 it is a negation, which wraps as MIR does where wasm would trap.
+    fn signed_divide(&mut self, ty: Int, a: NodeId, b: NodeId) -> NodeId {
+        let held = ty.val_type();
+        let code = self.either(ty, 0x6D, 0x7F);
+        if ty.is_narrow() {
+            let result = self.graph.op2(code, held, a, b);
+            return self.normal(ty, result);
+        }
+        if let Some(by) = self.graph.known(b)
+            && ty.value(by) != -1
+        {
+            return self.graph.op2(code, held, a, b);
+        }
+        // Dividing by 1 instead never traps.
+        let ones = self.int(ty, u64::MAX);
+        let same = self.either(ty, 0x46, 0x51);
+        let test = self.graph.op2(same, I32, b, ones);
+        let one = self.int(ty, 1);
+        let safe = self.graph.select(one, b, test);
+        let quotient = self.graph.op2(code, held, a, safe);
+        let zero = self.int(ty, 0);
+        let subtract = self.either(ty, 0x6B, 0x7D);
+        let negated = self.graph.op2(subtract, held, zero, a);
+        self.graph.select(negated, quotient, test)
+    }
+
+    fn float_unary(&mut self, op: UnaryOp, is_double: bool, a: NodeId) -> Outcome<NodeId> {
+        let ty = float(is_double);
+        let (single, double) = match op {
+            UnaryOp::Neg => (0x8C, 0x9A),
+            UnaryOp::Abs(_) => (0x8B, 0x99),
+            UnaryOp::Sqrt(_) => (0x91, 0x9F),
+            UnaryOp::ToWhole(_, Rounding::TowardPositive) => (0x8D, 0x9B),
+            UnaryOp::ToWhole(_, Rounding::TowardNegative) => (0x8E, 0x9C),
+            UnaryOp::ToWhole(_, Rounding::TowardZero) => (0x8F, 0x9D),
+            UnaryOp::ToWhole(_, Rounding::TiesEven) => (0x90, 0x9E),
+            UnaryOp::IsNan => {
+                return Ok(self.graph.op2(if is_double { 0x62 } else { 0x5C }, I32, a, a));
+            }
+            UnaryOp::ToWhole(_, Rounding::TiesAway) => {
+                // One further from zero if at least a half was cut off. All of this is exact.
+                let codes = if is_double {
+                    [0x9D, 0xA1, 0x99, 0x66, 0xA6, 0xA0]
+                } else {
+                    [0x8F, 0x93, 0x8B, 0x60, 0x98, 0x92]
+                };
+                let (one, half) = if is_double {
+                    (0x3FF0_0000_0000_0000, 0x3FE0_0000_0000_0000)
+                } else {
+                    (0x3F80_0000, 0x3F00_0000)
+                };
+                let (zero, one) = (self.graph.constant(ty, 0, 0), self.graph.constant(ty, one, 0));
+                let half = self.graph.constant(ty, half, 0);
+                let cut = self.graph.op1(codes[0], ty, a);
+                let rest = self.graph.op2(codes[1], ty, a, cut);
+                let rest = self.graph.op1(codes[2], ty, rest);
+                let is_far = self.graph.op2(codes[3], I32, rest, half);
+                let step = self.graph.select(one, zero, is_far);
+                let step = self.graph.op2(codes[4], ty, step, a);
+                return Ok(self.graph.op2(codes[5], ty, cut, step));
+            }
+            UnaryOp::Canonical => {
+                let bits = if is_double { 0x7FF8_0000_0000_0000 } else { 0x7FC0_0000 };
+                let nan = self.graph.constant(ty, bits, 0);
+                let is_number = self.graph.op2(if is_double { 0x61 } else { 0x5B }, I32, a, a);
+                return Ok(self.graph.select(a, nan, is_number));
+            }
+            _ => return unsupported(format!("{op:?} of a float")),
+        };
+        Ok(self.graph.op1(if is_double { double } else { single }, ty, a))
+    }
+
+    fn float_binary(&mut self, op: BinaryOp, is_double: bool, a: NodeId, b: NodeId) -> Outcome<NodeId> {
+        let ty = float(is_double);
+        let (single, double, gives) = match op {
+            BinaryOp::Add(_) => (0x92, 0xA0, ty),
+            BinaryOp::Sub(_) => (0x93, 0xA1, ty),
+            BinaryOp::Mul(_) => (0x94, 0xA2, ty),
+            BinaryOp::Div(_) => (0x95, 0xA3, ty),
+            // `Min` and `Max` ignore a NaN, which wasm's don't.
+            BinaryOp::Minimum(_) => (0x96, 0xA4, ty),
+            BinaryOp::Maximum(_) => (0x97, 0xA5, ty),
+            BinaryOp::CopySign => (0x98, 0xA6, ty),
+            BinaryOp::Eq => (0x5B, 0x61, I32),
+            BinaryOp::Ne => (0x5C, 0x62, I32),
+            BinaryOp::Lt => (0x5D, 0x63, I32),
+            BinaryOp::Gt => (0x5E, 0x64, I32),
+            BinaryOp::Le => (0x5F, 0x65, I32),
+            BinaryOp::Ge => (0x60, 0x66, I32),
+            BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                // Of two zeros, or two NaNs, the first.
+                let test = match (op, is_double) {
+                    (BinaryOp::Min(_), false) => 0x5F,
+                    (BinaryOp::Min(_), true) => 0x65,
+                    (_, false) => 0x60,
+                    (_, true) => 0x66,
+                };
+                let wins = self.graph.op2(test, I32, a, b);
+                let is_alone = self.graph.op2(if is_double { 0x62 } else { 0x5C }, I32, b, b);
+                let test = self.graph.op2(0x72, I32, wins, is_alone);
+                return Ok(self.graph.select(a, b, test));
+            }
+            BinaryOp::Rem(_) => {
+                let node = self.graph.node(b);
+                let one = if is_double { 0x3FF0_0000_0000_0000 } else { 0x3F80_0000 };
+                if node.kind == crate::graph::Kind::Const && node.low == one {
+                    // The part after the point is exact, and has the sign of the whole.
+                    let (cut, subtract, sign) =
+                        if is_double { (0x9D, 0xA1, 0xA6) } else { (0x8F, 0x93, 0x98) };
+                    let whole = self.graph.op1(cut, ty, a);
+                    let rest = self.graph.op2(subtract, ty, a, whole);
+                    return Ok(self.graph.op2(sign, ty, rest, a));
+                }
+                return Ok(self.helper(if is_double { "rem64" } else { "rem32" }, vec![a, b], ty));
+            }
+            _ => return unsupported(format!("{op:?} of floats")),
+        };
+        Ok(self.graph.op2(if is_double { double } else { single }, gives, a, b))
+    }
+
+    /// A cast that keeps the number, keeps an integer's low bits, or rounds to a float.
+    pub(crate) fn cast(&mut self, from: Ty, to: Ty, a: NodeId) -> Outcome<NodeId> {
+        Ok(match (self.scalar_type(from)?, self.scalar_type(to)?) {
+            (Scalar::Int(from), Scalar::Int(to)) => self.convert(from, to, a),
+            (Scalar::Int(from), Scalar::F32) => {
+                let (narrow, wide) = if from.signed { (0xB2, 0xB4) } else { (0xB3, 0xB5) };
+                let code = self.either(from, narrow, wide);
+                self.graph.op1(code, ValType::F32, a)
+            }
+            (Scalar::Int(from), Scalar::F64) => {
+                let (narrow, wide) = if from.signed { (0xB7, 0xB9) } else { (0xB8, 0xBA) };
+                let code = self.either(from, narrow, wide);
+                self.graph.op1(code, ValType::F64, a)
+            }
+            (Scalar::F32, Scalar::Int(to)) => {
+                let (narrow, wide) = if to.signed { (0xA8, 0xAE) } else { (0xA9, 0xAF) };
+                let code = self.either(to, narrow, wide);
+                let result = self.graph.op1(code, to.val_type(), a);
+                self.normal(to, result)
+            }
+            (Scalar::F64, Scalar::Int(to)) => {
+                let (narrow, wide) = if to.signed { (0xAA, 0xB0) } else { (0xAB, 0xB1) };
+                let code = self.either(to, narrow, wide);
+                let result = self.graph.op1(code, to.val_type(), a);
+                self.normal(to, result)
+            }
+            (Scalar::F32, Scalar::F64) => self.graph.op1(0xBB, ValType::F64, a),
+            (Scalar::F64, Scalar::F32) => self.graph.op1(0xB6, ValType::F32, a),
+            (Scalar::F32, Scalar::F32) | (Scalar::F64, Scalar::F64) => a,
+            _ => return unsupported(format!("a cast from {from:?} to {to:?}")),
+        })
+    }
+
+    pub(crate) fn convert(&mut self, from: Int, to: Int, a: NodeId) -> NodeId {
+        if to.is_wide() {
+            if from.is_wide() {
+                return a;
+            }
+            return self.graph.op1(if from.signed { 0xAC } else { 0xAD }, I64, a);
+        }
+        let mut a = a;
+        if from.is_wide() {
+            a = self.graph.op1(0xA7, I32, a);
+        }
+        let is_kept = !from.signed && from.width < to.width
+            || from.signed && to.signed && from.width <= to.width
+            || from == to;
+        if is_kept { a } else { self.normal(to, a) }
+    }
+
+    pub(crate) fn saturate(&mut self, from: Ty, to: Ty, a: NodeId) -> Outcome<NodeId> {
+        let (is_double, to) = match (self.scalar_type(from)?, self.scalar_type(to)?) {
+            (Scalar::F32, Scalar::Int(to)) => (false, to),
+            (Scalar::F64, Scalar::Int(to)) => (true, to),
+            (Scalar::Int(from), Scalar::Int(to)) => return self.saturate_int(from, to, a),
+            _ => return unsupported(format!("a saturating cast from {from:?} to {to:?}")),
+        };
+        // A narrow integer comes from the nearest `i32`, which is then clamped.
+        let is_signed = to.signed || to.is_narrow();
+        let code = !is_signed as u32 + 2 * is_double as u32 + 4 * to.is_wide() as u32;
+        let whole = self.graph.op1(0xFC0000 | code, to.val_type(), a);
+        if to.is_narrow() {
+            return self.saturate_int(Int { width: 32, signed: true }, to, whole);
+        }
+        Ok(whole)
+    }
+
+    fn saturate_int(&mut self, from: Int, to: Int, a: NodeId) -> Outcome<NodeId> {
+        if to.is_wide() || to.width == 32 && !to.signed && from.is_wide() {
+            return unsupported(String::from("a clamping cast between these integers"));
+        }
+        let held = from.val_type();
+        let (low, high) = if to.signed {
+            (-(1i64 << (to.width - 1)), (1i64 << (to.width - 1)) - 1)
+        } else {
+            (0, (1i64 << to.width) - 1)
+        };
+        let mut a = a;
+        if from.signed {
+            let low = self.int(from, low as u64);
+            let test = self.int_test(BinaryOp::Lt, from, a, low)?;
+            a = self.graph.select(low, a, test);
+        }
+        if from.width >= to.width {
+            let high = self.int(from, high as u64);
+            let test = self.int_test(BinaryOp::Gt, from, a, high)?;
+            a = self.graph.select(high, a, test);
+        }
+        Ok(if held == I64 { self.graph.op1(0xA7, I32, a) } else { a })
+    }
+
+    pub(crate) fn bit_cast(&mut self, from: Ty, to: Ty, a: NodeId) -> Outcome<NodeId> {
+        Ok(match (self.scalar_type(from)?, self.scalar_type(to)?) {
+            (Scalar::F32, Scalar::Int(_)) => self.graph.op1(0xBC, I32, a),
+            (Scalar::F64, Scalar::Int(_)) => self.graph.op1(0xBD, I64, a),
+            (Scalar::Int(_), Scalar::F32) => self.graph.op1(0xBE, ValType::F32, a),
+            (Scalar::Int(_), Scalar::F64) => self.graph.op1(0xBF, ValType::F64, a),
+            (Scalar::Int(from), Scalar::Int(to)) if from.width == to.width => self.convert(from, to, a),
+            (Scalar::F32, Scalar::F32) | (Scalar::F64, Scalar::F64) => a,
+            _ => return unsupported(format!("a bit cast from {from:?} to {to:?}")),
+        })
+    }
+}
+
+fn float(is_double: bool) -> ValType {
+    if is_double { ValType::F64 } else { ValType::F32 }
+}

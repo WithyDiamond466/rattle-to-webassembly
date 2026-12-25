@@ -1,0 +1,617 @@
+//! Writes a graph as wasm's instructions.
+
+use crate::ValType;
+use crate::graph::{Callee, Graph, Kind, LOWEST, NodeId, Region, Stmt};
+use crate::writer::Writer;
+
+const NO_RESULT: u8 = 0x40;
+const IF: u8 = 0x04;
+const BLOCK: u8 = 0x02;
+const LOOP: u8 = 0x03;
+const ELSE: u8 = 0x05;
+const END: u8 = 0x0B;
+
+/// The function's stack space. A function that calls none needn't tell others how much it takes.
+#[derive(Clone, Copy)]
+pub(crate) struct Frame {
+    pub(crate) slot: u32,
+    pub(crate) size: u32,
+    /// 16, or more if the function keeps something that needs it.
+    pub(crate) align: u32,
+    pub(crate) makes_calls: bool,
+    /// Whether to stop the program if there is no room for it.
+    pub(crate) is_checked: bool,
+}
+
+#[derive(Drop)]
+struct Emitter<'g> {
+    graph: &'g Graph,
+    code: Writer,
+    /// How many uses of each node are still to come.
+    uses: Vec<u32>,
+    /// The wasm local that holds each node, plus one.
+    held: Vec<u32>,
+    /// The wasm local of each slot.
+    slots: Vec<u32>,
+    locals: Vec<ValType>,
+    parameter_count: u32,
+    /// Nodes that aren't computed yet.
+    pending: Vec<NodeId>,
+    depth: u32,
+    labels: Vec<(u32, u32)>,
+    frame: Option<Frame>,
+    /// Where the caller's end of the stack is, if the frame's place can't tell.
+    caller_end: u32,
+    seen: Vec<u32>,
+    round: u32,
+}
+
+/// The locals' types and the instructions. The parameters are the first slots.
+pub(crate) fn emit(
+    graph: &Graph,
+    body: &[Stmt],
+    parameter_count: u32,
+    frame: Option<Frame>,
+) -> Vec<u8> {
+    let count = graph.nodes.len();
+    let mut uses = Vec::new();
+    uses.resize(count, 0);
+    let live = count_uses(graph, body, &mut uses, frame);
+    let mut emitter = Emitter {
+        graph,
+        code: Writer::new(),
+        uses,
+        held: Vec::new(),
+        slots: Vec::new(),
+        locals: Vec::new(),
+        parameter_count,
+        pending: Vec::new(),
+        depth: 0,
+        labels: Vec::new(),
+        frame,
+        caller_end: 0,
+        seen: Vec::new(),
+        round: 0,
+    };
+    emitter.held.resize(count, 0);
+    emitter.seen.resize(count, 0);
+    for (slot, ty) in graph.slot_types.iter().enumerate() {
+        if (slot as u32) < parameter_count {
+            emitter.slots.push(slot as u32);
+        } else if live[slot] {
+            let local = emitter.local(*ty);
+            emitter.slots.push(local);
+        } else {
+            emitter.slots.push(u32::MAX);
+        }
+    }
+    if let Some(frame) = frame {
+        let local = emitter.slots[frame.slot as usize];
+        emitter.op(0x23);
+        emitter.code.unsigned(0);
+        if frame.align > 16 {
+            emitter.caller_end = emitter.local(ValType::I32);
+            emitter.indexed(0x22, emitter.caller_end);
+        }
+        emitter.i32(frame.size as i32);
+        emitter.op(0x6B);
+        if frame.align > 16 {
+            emitter.i32(-(frame.align as i32));
+            emitter.op(0x71);
+        }
+        emitter.indexed(0x22, local);
+        if frame.makes_calls {
+            emitter.op(0x24);
+            emitter.code.unsigned(0);
+        } else {
+            emitter.op(0x1A);
+        }
+        if frame.is_checked {
+            emitter.indexed(0x20, local);
+            emitter.i32(LOWEST as i32);
+            emitter.op(0x48);
+            emitter.code.raw(&[IF, NO_RESULT]);
+            // This is how JavaScript knows why the program stopped.
+            if !frame.makes_calls {
+                emitter.indexed(0x20, local);
+                emitter.indexed(0x24, 0);
+            }
+            emitter.code.raw(&[0x00, END]);
+        }
+    }
+    emitter.body(body);
+    // A body always returns or jumps. This tells the validator so.
+    emitter.code.byte(0x00);
+    emitter.code.byte(END);
+
+    let mut out = Writer::new();
+    let mut runs: Vec<(u32, ValType)> = Vec::new();
+    for ty in &emitter.locals {
+        if let Some(last) = runs.last_mut()
+            && last.1 == *ty
+        {
+            last.0 += 1;
+            continue;
+        }
+        runs.push((1, *ty));
+    }
+    out.unsigned(runs.len() as u64);
+    for (count, ty) in runs {
+        out.unsigned(count as u64);
+        out.byte(ty.code());
+    }
+    out.raw(&emitter.code.bytes);
+    out.bytes
+}
+
+/// Counts the uses of what is needed, and tells which slots are ever read.
+fn count_uses(graph: &Graph, body: &[Stmt], uses: &mut Vec<u32>, frame: Option<Frame>) -> Vec<bool> {
+    let mut live = Vec::new();
+    live.resize(graph.slot_types.len(), false);
+    if let Some(frame) = frame {
+        live[frame.slot as usize] = true;
+    }
+    let mut setters: Vec<Vec<NodeId>> = Vec::new();
+    for _ in 0..graph.slot_types.len() {
+        setters.push(Vec::new());
+    }
+    let mut work = Vec::new();
+    roots(body, &mut setters, &mut work);
+    while let Some(id) = work.pop() {
+        uses[id as usize] += 1;
+        if uses[id as usize] > 1 {
+            continue;
+        }
+        let node = graph.node(id);
+        for index in 0..node.count as usize {
+            work.push(node.args[index]);
+        }
+        if node.kind == Kind::Read && !live[node.op as usize] {
+            live[node.op as usize] = true;
+            for value in &setters[node.op as usize] {
+                work.push(*value);
+            }
+        }
+    }
+    live
+}
+
+fn roots(body: &[Stmt], setters: &mut Vec<Vec<NodeId>>, work: &mut Vec<NodeId>) {
+    for stmt in body {
+        match stmt {
+            Stmt::Let(_) | Stmt::Exit(_) | Stmt::Unreachable => {}
+            Stmt::Set(sets) => {
+                for (slot, value) in sets {
+                    setters[*slot as usize].push(*value);
+                }
+            }
+            Stmt::Store { address, value, .. } => {
+                work.push(*address);
+                work.push(*value);
+            }
+            Stmt::Call { callee, operands, .. } => {
+                for operand in operands {
+                    work.push(*operand);
+                }
+                if let Callee::Indirect(_, at) = callee {
+                    work.push(*at);
+                }
+            }
+            Stmt::Bulk(_, operands) => {
+                for operand in operands {
+                    work.push(*operand);
+                }
+            }
+            Stmt::If(test, yes, no) => {
+                work.push(*test);
+                roots(&yes.stmts, setters, work);
+                roots(&no.stmts, setters, work);
+            }
+            Stmt::Block(_, inner) | Stmt::Loop(_, inner) => roots(&inner.stmts, setters, work),
+            Stmt::Return(values) => {
+                for value in values {
+                    work.push(*value);
+                }
+            }
+        }
+    }
+}
+
+/// Which changes a pending node has to be computed before.
+#[derive(Clone, Copy)]
+enum Change<'a> {
+    Memory,
+    Slots(&'a [u32]),
+    /// Another region, which sets these slots.
+    Region(&'a [u32]),
+}
+
+impl<'g> Emitter<'g> {
+    fn local(&mut self, ty: ValType) -> u32 {
+        self.locals.push(ty);
+        self.parameter_count + self.locals.len() as u32 - 1
+    }
+
+    fn op(&mut self, op: u32) {
+        if op < 0x100 {
+            self.code.byte(op as u8);
+        } else {
+            self.code.byte((op >> 16) as u8);
+            self.code.unsigned((op & 0xFFFF) as u64);
+        }
+    }
+
+    fn indexed(&mut self, op: u32, index: u32) {
+        self.op(op);
+        self.code.unsigned(index as u64);
+    }
+
+    fn i32(&mut self, value: i32) {
+        self.op(0x41);
+        self.code.signed(value as i64);
+    }
+
+    /// Leaves the node's value on the stack.
+    fn value(&mut self, id: NodeId) {
+        let node = self.graph.node(id);
+        if node.kind == Kind::Const {
+            match node.ty {
+                ValType::I32 => self.i32(node.low as u32 as i32),
+                ValType::I64 => {
+                    self.op(0x42);
+                    self.code.signed(node.low as i64);
+                }
+                ValType::F32 => {
+                    self.op(0x43);
+                    self.code.raw(&(node.low as u32).to_le_bytes());
+                }
+                ValType::F64 => {
+                    self.op(0x44);
+                    self.code.raw(&node.low.to_le_bytes());
+                }
+                ValType::V128 => {
+                    self.op(0xFD000C);
+                    self.code.raw(&node.low.to_le_bytes());
+                    self.code.raw(&node.high.to_le_bytes());
+                }
+            }
+            return;
+        }
+        let left = self.uses[id as usize].saturating_sub(1);
+        self.uses[id as usize] = left;
+        let held = self.held[id as usize];
+        if held != 0 {
+            self.indexed(0x20, held - 1);
+            return;
+        }
+        if node.kind == Kind::Read {
+            let local = self.slots[node.op as usize];
+            self.indexed(0x20, local);
+            return;
+        }
+        for index in 0..node.count as usize {
+            self.value(node.args[index]);
+        }
+        self.instruction(id);
+        if left > 0 || !self.graph.options.stacks {
+            let local = self.local(node.ty);
+            self.held[id as usize] = local + 1;
+            self.indexed(0x22, local);
+        }
+    }
+
+    fn instruction(&mut self, id: NodeId) {
+        let node = self.graph.node(id);
+        self.op(node.op);
+        if node.kind == Kind::Load {
+            self.code.unsigned(node.high);
+            self.code.unsigned(node.low);
+        } else if node.op == 0xFD000D {
+            self.code.raw(&node.low.to_le_bytes());
+            self.code.raw(&node.high.to_le_bytes());
+        } else if 0xFD0015 <= node.op && node.op <= 0xFD0022 {
+            // The lane.
+            self.code.byte(node.low as u8);
+        }
+    }
+
+    fn changes(&mut self, id: NodeId, change: Change<'_>, is_top: bool) -> bool {
+        if self.held[id as usize] != 0 || self.seen[id as usize] == self.round {
+            return false;
+        }
+        self.seen[id as usize] = self.round;
+        let node = self.graph.node(id);
+        match node.kind {
+            Kind::Const => return false,
+            Kind::Read => {
+                return match change {
+                    Change::Memory => false,
+                    Change::Slots(slots) | Change::Region(slots) => slots.contains(&node.op),
+                };
+            }
+            Kind::Load => {
+                if let Change::Memory = change {
+                    return true;
+                }
+            }
+            Kind::Op => {}
+        }
+        if is_top && let Change::Region(_) = change {
+            return true;
+        }
+        for index in 0..node.count as usize {
+            if self.changes(node.args[index], change, false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Computes each node that is still needed and that the change would spoil.
+    fn settle(&mut self, change: Change<'_>) {
+        let mut index = self.pending.len();
+        while index > 0 {
+            index -= 1;
+            let id = self.pending[index];
+            if self.uses[id as usize] == 0 || self.held[id as usize] != 0 {
+                continue;
+            }
+            self.round += 1;
+            if !self.changes(id, change, true) {
+                continue;
+            }
+            // This isn't one of its uses.
+            self.uses[id as usize] += 1;
+            self.value(id);
+            if self.held[id as usize] == 0 {
+                let local = self.local(self.graph.ty(id));
+                self.held[id as usize] = local + 1;
+                self.indexed(0x22, local);
+            }
+            let end = self.code.bytes.len();
+            self.drop_top(id, end);
+        }
+        let mut kept = Vec::new();
+        for id in &self.pending {
+            if self.uses[*id as usize] != 0 && self.held[*id as usize] == 0 {
+                kept.push(*id);
+            }
+        }
+        self.pending = kept;
+    }
+
+    /// Turns the `local.tee` that was just written into a `local.set`.
+    fn drop_top(&mut self, id: NodeId, end: usize) {
+        let local = self.held[id as usize] - 1;
+        let mut size = 2;
+        let mut rest = local >> 7;
+        while rest != 0 {
+            size += 1;
+            rest >>= 7;
+        }
+        let start = end - size;
+        if self.code.bytes[start] == 0x22 {
+            self.code.bytes[start] = 0x21;
+        } else {
+            self.op(0x1A);
+        }
+    }
+
+    fn body(&mut self, body: &[Stmt]) {
+        let kept = self.pending.len();
+        for stmt in body {
+            match stmt {
+                Stmt::Let(id) => {
+                    if self.uses[*id as usize] == 0 {
+                        continue;
+                    }
+                    self.pending.push(*id);
+                    if !self.graph.options.stacks && self.graph.node(*id).kind != Kind::Read {
+                        self.uses[*id as usize] += 1;
+                        self.value(*id);
+                        let end = self.code.bytes.len();
+                        self.drop_top(*id, end);
+                    }
+                }
+                Stmt::Set(sets) => self.set(sets),
+                Stmt::Store { op, align, offset, address, value } => {
+                    self.value(*address);
+                    self.value(*value);
+                    self.settle(Change::Memory);
+                    self.op(*op);
+                    self.code.unsigned(*align as u64);
+                    self.code.unsigned(*offset as u64);
+                }
+                Stmt::Call { callee, operands, results } => {
+                    for operand in operands {
+                        self.value(*operand);
+                    }
+                    if let Callee::Indirect(_, at) = callee {
+                        self.value(*at);
+                    }
+                    self.settle(Change::Memory);
+                    self.settle(Change::Slots(results));
+                    match callee {
+                        Callee::Direct(function) => self.indexed(0x10, *function),
+                        Callee::Indirect(ty, _) => {
+                            self.indexed(0x11, *ty);
+                            self.code.byte(0);
+                        }
+                        Callee::Grow => {
+                            self.op(0x40);
+                            self.code.byte(0);
+                        }
+                    }
+                    for slot in results.iter().rev() {
+                        let local = self.slots[*slot as usize];
+                        if local == u32::MAX {
+                            self.op(0x1A);
+                        } else {
+                            self.indexed(0x21, local);
+                        }
+                    }
+                }
+                Stmt::Bulk(op, operands) => {
+                    for operand in operands {
+                        self.value(*operand);
+                    }
+                    self.settle(Change::Memory);
+                    self.op(*op);
+                    self.code.byte(0);
+                    if *op == 0xFC000A {
+                        self.code.byte(0);
+                    }
+                }
+                Stmt::If(test, yes, no) => self.branch(*test, yes, no),
+                Stmt::Block(label, inner) => {
+                    self.enter(inner);
+                    self.region(BLOCK, *label, inner);
+                }
+                Stmt::Loop(label, inner) => {
+                    self.enter(inner);
+                    self.region(LOOP, *label, inner);
+                }
+                Stmt::Exit(label) => {
+                    self.jump(0x0C, *label);
+                    break;
+                }
+                Stmt::Return(values) => {
+                    for value in values {
+                        self.value(*value);
+                    }
+                    if let Some(frame) = self.frame
+                        && frame.makes_calls
+                    {
+                        if frame.align > 16 {
+                            self.indexed(0x20, self.caller_end);
+                        } else {
+                            let local = self.slots[frame.slot as usize];
+                            self.indexed(0x20, local);
+                            self.i32(frame.size as i32);
+                            self.op(0x6A);
+                        }
+                        self.indexed(0x24, 0);
+                    }
+                    self.op(0x0F);
+                    break;
+                }
+                Stmt::Unreachable => {
+                    self.op(0x00);
+                    break;
+                }
+            }
+        }
+        self.pending.truncate(kept);
+    }
+
+    fn set(&mut self, sets: &[(u32, NodeId)]) {
+        let mut slots = Vec::new();
+        for (slot, value) in sets {
+            if self.slots[*slot as usize] != u32::MAX {
+                self.value(*value);
+                slots.push(*slot);
+            }
+        }
+        if slots.is_empty() {
+            return;
+        }
+        self.settle(Change::Slots(&slots));
+        for slot in slots.iter().rev() {
+            let local = self.slots[*slot as usize];
+            self.indexed(0x21, local);
+        }
+    }
+
+    /// Before a region, everything that it or what follows needs is computed.
+    fn enter(&mut self, region: &Region) {
+        self.settle(Change::Region(&region.sets));
+        if region.writes {
+            self.settle(Change::Memory);
+        }
+    }
+
+    fn jump(&mut self, op: u32, label: u32) {
+        let mut target = 0;
+        for (it, depth) in &self.labels {
+            if *it == label {
+                target = *depth;
+            }
+        }
+        self.indexed(op, self.depth - target - 1);
+    }
+
+    fn region(&mut self, op: u8, label: u32, inner: &Region) {
+        self.code.byte(op);
+        self.code.byte(NO_RESULT);
+        self.labels.push((label, self.depth));
+        self.depth += 1;
+        self.body(&inner.stmts);
+        if op == LOOP && !ends(&inner.stmts) {
+            self.jump(0x0C, label);
+        }
+        self.depth -= 1;
+        self.labels.pop();
+        self.code.byte(END);
+        if op == LOOP {
+            // Nothing leaves a loop at its end.
+            self.code.byte(0x00);
+        }
+    }
+
+    fn branch(&mut self, test: NodeId, yes: &Region, no: &Region) {
+        let (first, second) = (only_exit(yes), only_exit(no));
+        if is_empty(no) && let Some(label) = first {
+            self.value(test);
+            self.jump(0x0D, label);
+            return;
+        }
+        if is_empty(yes) && let Some(label) = second {
+            self.value(test);
+            self.invert();
+            self.jump(0x0D, label);
+            return;
+        }
+        self.value(test);
+        self.enter(yes);
+        self.enter(no);
+        let (yes, no) = if is_empty(yes) {
+            self.invert();
+            (no, yes)
+        } else {
+            (yes, no)
+        };
+        self.code.byte(IF);
+        self.code.byte(NO_RESULT);
+        self.depth += 1;
+        self.body(&yes.stmts);
+        if !is_empty(no) {
+            self.code.byte(ELSE);
+            self.body(&no.stmts);
+        }
+        self.depth -= 1;
+        self.code.byte(END);
+    }
+
+    /// Turns the test on the stack around.
+    fn invert(&mut self) {
+        self.op(0x45);
+    }
+}
+
+fn ends(body: &[Stmt]) -> bool {
+    match body.last() {
+        Some(Stmt::Exit(_) | Stmt::Return(_) | Stmt::Unreachable) => true,
+        _ => false,
+    }
+}
+
+fn is_empty(region: &Region) -> bool {
+    region.stmts.is_empty()
+}
+
+fn only_exit(region: &Region) -> Option<u32> {
+    match region.stmts.as_slice() {
+        [Stmt::Exit(label)] => Some(*label),
+        _ => None,
+    }
+}

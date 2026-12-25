@@ -1,0 +1,98 @@
+//! Reads and writes the `.rtm` files that `rattle mir` writes, without the compiler's own `cli` crate.
+
+#![targets("x86_64-linux")]
+
+use base::{IdVec, ItemId, Name};
+use encoding::Decoder;
+use mir::{PackedDeclaration, PackedFunction};
+
+pub type Functions = Vec<(ItemId, (Name, PackedFunction))>;
+pub type Declarations = Vec<(ItemId, (Name, PackedDeclaration))>;
+
+/// What only `ropt` knows: which finished copy each `dyn` or function pointer leads to, as a function whose one call
+/// names the instance, and the names of the functions that no crate defines.
+pub type Links = (Functions, Vec<Name>);
+
+/// The limits are a `u32` with its checksum, and the payload ends in a checksum too.
+const LIMITS_BYTES: usize = 12;
+const CHECKSUM_BYTES: usize = 8;
+const OURS: &[u8] = b"rattle ours mir\n";
+
+#[unconfined]
+pub fn read(path: &str) -> Result<(Functions, Declarations), String> {
+    let Ok(file) = std::fs::read(path) else {
+        return Err(format!("error: can't read {path}"));
+    };
+    match decode(&file) {
+        Some((functions, declarations, _)) => Ok((functions, declarations)),
+        None => Err(format!("error: {path} isn't a file of MIR from this compiler")),
+    }
+}
+
+/// The links of a file of `ropt`'s, and none for the compiler's own files.
+#[unconfined]
+pub fn read_links(path: &str) -> Result<Links, String> {
+    let Ok(file) = std::fs::read(path) else {
+        return Err(format!("error: can't read {path}"));
+    };
+    match decode(&file) {
+        Some((_, _, links)) => Ok(links),
+        None => Err(format!("error: {path} isn't a file of MIR from this compiler")),
+    }
+}
+
+/// Where a file's value starts, after a header that ends in these bytes, its versions and its limits.
+pub fn payload_start(file: &[u8], kind: &[u8]) -> Option<usize> {
+    let line = file.iter().position(|byte| *byte == b'\n')? + 1;
+    let (header, rest) = file.split_at_checked(line)?;
+    if !header.starts_with(b"rattle ") || !header.ends_with(kind) {
+        return None;
+    }
+    let (len, _) = rest.split_at_checked(8)?;
+    let mut versions = 0;
+    for index in 0..8 {
+        versions |= (len[index] as usize) << (8 * index);
+    }
+    let start = line.checked_add(8)?.checked_add(versions)?.checked_add(LIMITS_BYTES)?;
+    if start > file.len() {
+        return None;
+    }
+    Some(start)
+}
+
+fn decode(file: &[u8]) -> Option<(Functions, Declarations, Links)> {
+    let start = payload_start(file, b" mir\n")?;
+    let end = file.len().checked_sub(CHECKSUM_BYTES)?;
+    let mut input = Decoder::new(file.get(start..end)?);
+    let Ok(functions) = input.read_list() else {
+        return None;
+    };
+    let Ok(declarations) = input.read_list() else {
+        return None;
+    };
+    if !file.starts_with(OURS) {
+        return Some((functions, declarations, (Vec::new(), Vec::new())));
+    }
+    let Ok(exposed) = input.read_list() else {
+        return None;
+    };
+    let Ok(foreign) = input.read_list() else {
+        return None;
+    };
+    Some((functions, declarations, (exposed, foreign)))
+}
+
+/// A file that `read` takes. Its checksums are zeros, so the compiler itself refuses it.
+pub fn encode(functions: Functions, declarations: Declarations, links: Links) -> Vec<u8> {
+    let functions: IdVec<(), (ItemId, (Name, PackedFunction))> = IdVec::from_vec(functions);
+    let declarations: IdVec<(), (ItemId, (Name, PackedDeclaration))> = IdVec::from_vec(declarations);
+    let exposed: IdVec<(), (ItemId, (Name, PackedFunction))> = IdVec::from_vec(links.0);
+    let foreign: IdVec<(), Name> = IdVec::from_vec(links.1);
+    let out = encoding::to_payload(&((functions, declarations), (exposed, foreign)));
+    let mut file = Vec::new();
+    file.extend_from_slice(OURS);
+    file.resize(file.len() + 8 + LIMITS_BYTES, 0);
+    file.extend_from_slice(&out);
+    file.resize(file.len() + CHECKSUM_BYTES, 0);
+    file
+}

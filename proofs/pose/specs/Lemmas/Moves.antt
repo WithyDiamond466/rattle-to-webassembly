@@ -1,0 +1,330 @@
+-- What a load finds, what a store leaves, and what a branch teaches.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌
+from Rattle.pose.specs.Check use
+    Known, Lengths, Shape, Test, add_lit, any, as_real, decide, element, flag, fork, has, learn, left, less,
+    loaded, loaded_four, loaded_real, measured, num, real, same_num, same_term, same_test, settle, short, stored,
+    stored_four, variable, vec
+from Rattle.pose.specs.Lemmas.Memory use word-lt
+from Rattle.pose.specs.Lemmas.Numbers use
+    count-add_lit, eq_of, ge_of, leb_no, leb_yes, lt_of, same_num-sound, some_same
+from Rattle.pose.specs.Lemmas.Places use Element, Setup, element-fits, element-sound, store-kept, wholes-kept
+from Rattle.pose.specs.Lemmas.Related use Holds, Long, Near, Related, Spells, World
+from Rattle.pose.specs.Lemmas.Shapes use and_left, and_right
+from Rattle.pose.specs.Lemmas.Terms use
+    decide-sound, outcome, same_term-sound, same_test-sound, settle-sound
+from Rattle.pose.specs.Lemmas.Values use as_real-sound, four-Holds
+from Rattle.pose.specs.Plan use
+    Array, Arrays, Env, Job, Num, Plan, Term, count, done, each, eval, fetch, lit, means, read, update, value,
+    write_all, writes
+from Rattle.pose.specs.Same use Call, argument
+from Rattle.pose.specs.Wasm use Memory, State, bit, lane, put, put_words, word, words
+from RattleIeee.Float use Float
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub found : {A : Type 0} (r : Option A) (f : A → Bool)
+    → elim r as (λ _. Bool) [ none ↦ false | some x ↦ f x ] ≡ true
+    → (x : A) × (r ≡ some x) × (f x ≡ true)
+found none f h = absurd (grind_qf h)
+found (some x) f h = (x, refl, h)
+
+pub chain : {A B : Type 0} (r : Option A) (f : A → Option B) (y : B)
+    → elim r as (λ _. Option B) [ none ↦ none | some x ↦ f x ] ≡ some y
+    → (x : A) × (r ≡ some x) × (f x ≡ some y)
+chain none f y h = absurd (grind_qf h)
+chain (some x) f y h = (x, refl, h)
+
+pub guarded : {A : Type 0} (b : Bool) (x y : A) → cond b (some x) none ≡ some y → (b ≡ true) × (x ≡ y)
+guarded true x y h = (refl, some_same h)
+guarded false x y h = absurd (grind_qf h)
+
+unless : {A : Type 0} (b : Bool) (x y : A) → cond b none (some x) ≡ some y → (b ≡ false) × (x ≡ y)
+unless false x y h = (refl, some_same h)
+unless true x y h = absurd (grind_qf h)
+
+bit_back : (c : Bool) → not (eqb (bit c) 0) ≡ c
+bit_back true = refl
+bit_back false = refl
+
+beq_true : (b : Bool) → beq b true ≡ b
+beq_true true = refl
+beq_true false = refl
+
+beq_false : (b : Bool) → beq b false ≡ not b
+beq_false true = refl
+beq_false false = refl
+
+mod _ (job : Job) (it : Call) (setup : Setup job it) (env : Env) (final : Arrays) where
+  pub loaded-sound : (s : Known) (start now : Arrays) (m : Memory) (n : Num) (v : Shape)
+      → World job it env final start now s.facts s.lengths s.plan s.dirty m
+      → loaded job s n ≡ some v
+      → (leb (count env n + 4) it.size ≡ true) × Holds env start v (word m (count env n))
+  unfolding loaded eval
+  loaded-sound s start now m n v w h =
+      let ((a, i), e, h) = chain (element job s n) (λ (p : Array × Num). after_element p.0 p.1) v h in
+      let at = element-sound job it setup env start s n a i w.near w.learned w.long e in
+      (element-fits job it setup env n a i at, rw at.address (go a i at (eqb a.address job.wholes) refl h))
+    where
+      after_element : Array → Num → Option Shape
+      after_element a i =
+          cond (eqb a.address job.wholes) (some (num (fetch 1 i (lit 0))))
+            (cond (has s.dirty a.address) none (some (real (read a.address i))))
+      go : (a : Array) (i : Num) (at : Element job it setup env n a i) (r : Bool)
+          → eqb a.address job.wholes ≡ r
+          → cond r (some (num (fetch 1 i (lit 0)))) (cond (has s.dirty a.address) none (some (real (read a.address i)))) ≡ some v
+          → Holds env start v (word m (argument it a.address + 4 * count env i))
+      go a i at true e h =
+          let kept = wholes-kept job it setup now m at.index a (count env i) w.kept at.is_open at.there (eq_of _ _ e)
+              (omega (at.inside, at.enough)) in
+          let there : word it.memory (argument it a.address + 4 * count env i)
+                ≡ word it.memory (argument it job.wholes + 4 * count env i) =
+            ap (λ (x : ℕ). word it.memory (argument it x + 4 * count env i)) (eq_of _ _ e) in
+          let is : word m (argument it a.address + 4 * count env i) ≡ 1 * env.wholes (count env i) + 0 =
+            kept ∙ there ∙ sym (w.near.wholes (count env i)) ∙ omega in
+          rw (← some_same h) is
+      go a i at false e h =
+          let (clean, same) = unless (has s.dirty a.address) (real (read a.address i)) v h in
+          let is = w.kept.holds at.index a at.there (count env i) (omega (at.inside, at.enough)) in
+          rw (← same) (
+            word-lt m (argument it a.address + 4 * count env i) w.kept.bytes,
+            is ∙ ap (λ (f : ℕ → Float). f (count env i)) (sym (w.untouched a.address clean)))
+
+  loaded_real-sound : (s : Known) (start now : Arrays) (m : Memory) (n : Num) (t : Term)
+      → World job it env final start now s.facts s.lengths s.plan s.dirty m
+      → loaded_real job s n ≡ some t
+      → (leb (count env n + 4) it.size ≡ true) × Spells (word m (count env n)) (eval env start t)
+  unfolding loaded_real
+  loaded_real-sound s start now m n t w h = go (loaded job s n) refl h
+    where
+      go : (r : Option Shape)
+          → loaded job s n ≡ r
+          → elim r as (λ _. Option Term) [ some (real t) ↦ some t | _ ↦ none ] ≡ some t
+          → (leb (count env n + 4) it.size ≡ true) × Spells (word m (count env n)) (eval env start t)
+      go (some (real u)) e h =
+          let (fits, holds) = loaded-sound s start now m n (real u) w e in (fits, rw (← some_same h) holds)
+      go none e h = absurd (grind_qf h)
+      go (some any) e h = absurd (grind_qf h)
+      go (some (num _)) e h = absurd (grind_qf h)
+      go (some (flag _ _)) e h = absurd (grind_qf h)
+      go (some (vec _ _ _ _)) e h = absurd (grind_qf h)
+
+  pub loaded_four-sound : (s : Known) (start now : Arrays) (m : Memory) (n : Num) (v : Shape)
+      → World job it env final start now s.facts s.lengths s.plan s.dirty m
+      → loaded_four job s n ≡ some v
+      → (leb (count env n + 16) it.size ≡ true) × Holds env start v (words m (count env n))
+  unfolding loaded_four
+  loaded_four-sound s start now m n v w h =
+      let real_at : ℕ → Option Term = λ k. loaded_real job s (add_lit k n) in
+      let (p, e0, h) = chain (loaded_real job s n) _ v h in
+      let (q, e1, h) = chain (real_at 4) _ v h in
+      let (r, e2, h) = chain (real_at 8) _ v h in
+      let (u, e3, h) = chain (real_at 12) _ v h in
+      let first = loaded_real-sound s start now m n p w e0 in
+      let more : (k : ℕ) (t : Term)
+              → real_at k ≡ some t
+              → (leb (count env n + k + 4) it.size ≡ true) × Spells (word m (count env n + k)) (eval env start t) =
+          λ k t e. rw (← count-add_lit env k n) (loaded_real-sound s start now m (add_lit k n) t w e) in
+      let last = more 12 u e3 in
+      let end_is : count env n + 12 + 4 ≡ count env n + 16 = omega in
+      (rw end_is at last.0,
+        rw (← some_same h)
+          (four-Holds env start p q r u _ _ _ _ first.1 (more 4 q e1).1 (more 8 r e2).1 last.1))
+
+  -- What a store changes in what is known.
+  pub record Stored (s s' : Known) (start : Arrays) (m' : Memory) : Type 0 where
+    pub plan : Plan
+    pub dirty : List ℕ
+    pub is : s' ≡ record s { plan = plan; dirty = dirty }
+    pub now' : Arrays
+    pub world : World job it env final start now' s.facts s.lengths plan dirty m'
+
+  -- A store of the plan's next float.
+  pub stored-sound : (s : Known) (start now : Arrays) (m : Memory) (n : Num) (a : Shape) (v : ℕ) (s' : Known)
+      → World job it env final start now s.facts s.lengths s.plan s.dirty m
+      → Holds env start a v
+      → stored job s n a ≡ some s'
+      → (leb (count env n + 4) it.size ≡ true) × Stored s s' start (put m (count env n) v)
+  unfolding stored means write_all has
+  stored-sound s start now m n a v s' w held h =
+      let ((a', i), e, h) = chain (element job s n) (λ (p : Array × Num). after_element p.0 p.1 s.plan) s' h in
+      let at = element-sound job it setup env start s n a' i w.near w.learned w.long e in
+      (element-fits job it setup env n a' i at, rw at.address (go a' i at s.plan w h))
+    where
+      after_element : Array → Num → Plan → Option Known
+      after_element a' i p = elim p [
+          writes (w ∷ ws) rest ↦ elim (as_real job a) [
+            none ↦ none
+          | some t ↦
+              cond (a'.written
+                  && eqb w.array a'.address
+                  && same_num w.index i
+                  && same_term (settle s.facts w.term) t)
+                (some (record s { plan = writes ws rest; dirty = a'.address ∷ s.dirty })) none
+          ]
+        | _ ↦ none
+        ]
+      go : (a' : Array) (i : Num) (at : Element job it setup env n a' i) (p : Plan)
+          → World job it env final start now s.facts s.lengths p s.dirty m
+          → after_element a' i p ≡ some s'
+          → Stored s s' start (put m (argument it a'.address + 4 * count env i) v)
+      go a' i at done w h = absurd (grind_qf h)
+      go a' i at (each _ _ _ _) w h = absurd (grind_qf h)
+      go a' i at (writes [] _) w h = absurd (grind_qf h)
+      go a' i at (writes (o ∷ ws) others) w h =
+          let (t, e, h) = chain (as_real job a)
+              (λ (t : Term). cond (
+                a'.written && eqb o.array a'.address && same_num o.index i && same_term (settle s.facts o.term) t)
+                (some (record s { plan = writes ws others; dirty = a'.address ∷ s.dirty })) none) s' h in
+          let (fits, same) = guarded _ (record s { plan = writes ws others; dirty = a'.address ∷ s.dirty }) s' h in
+          let written : a'.written ≡ true = grind fits in
+          let array : eqb o.array a'.address ≡ true = grind fits in
+          let index : same_num o.index i ≡ true = grind fits in
+          let term : same_term (settle s.facts o.term) t ≡ true = grind fits in
+          let (narrow, spells) = as_real-sound job it setup env start s w.near w.learned w.long a t v e held in
+          let p : o.array ≡ a'.address = eq_of _ _ array in
+          let q : count env o.index ≡ count env i = ap (count env) (same_num-sound o.index i index) in
+          let r : eval env start o.term ≡ value v =
+            sym (settle-sound env start w.near.words s.facts o.term w.learned)
+            ∙ ap (eval env start) (same_term-sound _ t term) ∙ sym spells in
+          record {
+            plan = writes ws others;
+            dirty = a'.address ∷ s.dirty;
+            is = sym same;
+            now' = update a'.address (count env i) (value v) now;
+            world = record {
+              near = w.near;
+              learned = w.learned;
+              long = w.long;
+              aim = λ yes.
+                sym (λ k. means env others (write_all env start ws (update (p k) (q k) (r k) now))) ∙ w.aim yes;
+              still = λ no. absurd (grind (no, at.is_open));
+              untouched = λ x apart.
+                let differs : eqb x a'.address ≡ false = grind apart in
+                let before : has s.dirty x ≡ false = grind apart in
+                rw (differs) (w.untouched x before);
+              kept = store-kept job it setup now m at.index a' (count env i) v w.kept at.there written at.inside at.enough narrow;
+            };
+          }
+
+  -- The same with a constant added to the address, after another store.
+  stored-next : (s : Known) (p : Plan) (d : List ℕ) (start now : Arrays) (m : Memory) (k : ℕ) (n : Num) (a : Shape) (v : ℕ)
+      (s1 s' : Known)
+      → s1 ≡ record s { plan = p; dirty = d }
+      → World job it env final start now s.facts s.lengths p d m
+      → Holds env start a v
+      → stored job s1 (add_lit k n) a ≡ some s'
+      → (leb (count env n + k + 4) it.size ≡ true) × Stored s s' start (put m (count env n + k) v)
+  stored-next s p d start now m k n a v s1 s' is w held h =
+      let (fits, r) = stored-sound (record s { plan = p; dirty = d }) start now m (add_lit k n) a v s' w held (rw is at h) in
+      rw (← count-add_lit env k n)
+        (fits, record { plan = r.plan; dirty = r.dirty; is = r.is; now' = r.now'; world = r.world })
+
+  -- Four in a row.
+  pub stored_four-sound : (s : Known) (start now : Arrays) (m : Memory) (n : Num) (a : Shape) (v : ℕ) (s' : Known)
+      → World job it env final start now s.facts s.lengths s.plan s.dirty m
+      → Holds env start a v
+      → stored_four job s n a ≡ some s'
+      → (leb (count env n + 16) it.size ≡ true) × Stored s s' start (put_words m (count env n) v)
+  unfolding stored_four
+  stored_four-sound s start now m n (vec p q r u) v s4 w held h =
+      let (s1, e0, h) = chain (stored job s n (real p)) _ s4 h in
+      let (s2, e1, h) = chain (stored job s1 (add_lit 4 n) (real q)) _ s4 h in
+      let (s3, e2, e3) = chain (stored job s2 (add_lit 8 n) (real r)) _ s4 h in
+      let (_, one) = stored-sound s start now m n (real p) (lane 0 v) s1 w held.0 e0 in
+      let (_, two) = stored-next s one.plan one.dirty start one.now' _ 4 n (real q) (lane 1 v) s1 s2 one.is one.world held.1 e1 in
+      let (_, three) = stored-next s two.plan two.dirty start two.now' _ 8 n (real r) (lane 2 v) s2 s3 two.is two.world held.2 e2 in
+      let (fits, last) = stored-next s three.plan three.dirty start three.now' _ 12 n (real u) (lane 3 v) s3 s4 three.is three.world held.3 e3 in
+      let end_is : count env n + 12 + 4 ≡ count env n + 16 = omega in
+      (rw end_is at fits, last)
+  stored_four-sound s start now m n any v s' w held h = absurd (grind_qf h)
+  stored_four-sound s start now m n (num _) v s' w held h = absurd (grind_qf h)
+  stored_four-sound s start now m n (real _) v s' w held h = absurd (grind_qf h)
+  stored_four-sound s start now m n (flag _ _) v s' w held h = absurd (grind_qf h)
+
+  measured-sound : (start : Arrays) (lengths : Lengths) (test : Test) (b : Bool)
+      → Near job it env
+      → Long job it lengths
+      → outcome env start test ≡ b
+      → Long job it (measured lengths test b)
+  unfolding measured
+  measured-sound start short test b near long h = long
+  measured-sound start (left []) test b near long h = long
+  measured-sound start (left (a ∷ l)) test b near long h =
+      go (same_test test (less (variable a.length) (lit a.least))) refl b h
+    where
+      known : same_test test (less (variable a.length) (lit a.least)) ≡ true
+          → (b : Bool)
+          → outcome env start test ≡ b
+          → ltb (argument it a.length) a.least ≡ b
+      known e b h =
+          let is = near.vars a.length (long.1 0 a refl) in
+          let counts : 1 * env.vars a.length + 0 ≡ argument it a.length = omega is in
+          let same = ap (outcome env start) (same_test-sound test _ e) in
+          ap (λ (n : ℕ). ltb n a.least) (sym counts) ∙ sym same ∙ h
+      go : (r : Bool)
+          → same_test test (less (variable a.length) (lit a.least)) ≡ r
+          → (b : Bool)
+          → outcome env start test ≡ b
+          → Long job it (cond r (cond b short (left l)) (left (a ∷ l)))
+      go false e b h = long
+      go true e true h =
+          let shorter = lt_of _ _ (known e true h) in
+          long.0 ∙ rw (leb_no a.least (argument it a.length) shorter) refl
+      go true e false h =
+          let enough_there = ge_of _ _ (known e false h) in
+          (long.0 ∙ rw (leb_yes a.least (argument it a.length) enough_there) refl, λ i x h. long.1 (suc i) x h)
+
+  pub fork-sound : (v : Shape) (s : Known) (next : Bool → Known → Bool) (st : State) (x : ℕ)
+      (r : Related job it env final s st)
+      → fork v s next ≡ true
+      → Holds env r.start v x
+      → (s' : Known) × Related job it env final s' st × (next (not (eqb x 0)) s' ≡ true)
+  unfolding fork learn
+  fork-sound (num (lit m)) s next st x r h held = (s, r, rw held h)
+  fork-sound (flag b test) s next st x r h held = go (decide s.facts test) refl h
+    where
+      learned : (o : Bool) → outcome env r.start test ≡ o → Related job it env final (learn test o s) st
+      learned o is = record {
+        start = r.start;
+        now = r.now;
+        stack = r.stack;
+        locals = r.locals;
+        globals = r.globals;
+        world = record {
+          near = r.world.near;
+          learned = (is, r.world.learned);
+          long = measured-sound r.start s.lengths test o r.world.near r.world.long is;
+          aim = r.world.aim;
+          still = r.world.still;
+          untouched = r.world.untouched;
+          kept = r.world.kept;
+        };
+      }
+      both_ways : (o : Bool)
+          → outcome env r.start test ≡ o
+          → next b (learn test true s) ≡ true
+          → next (not b) (learn test false s) ≡ true
+          → (s' : Known) × Related job it env final s' st × (next (not (eqb x 0)) s' ≡ true)
+      both_ways true is first second =
+          (learn test true s, learned true is, rw (held, is, bit_back (beq b true), beq_true b) first)
+      both_ways false is first second =
+          (learn test false s, learned false is, rw (held, is, bit_back (beq b false), beq_false b) second)
+      go : (d : Option Bool)
+          → decide s.facts test ≡ d
+          → elim d as (λ _. Bool) [
+              none ↦ next b (learn test true s) && next (not b) (learn test false s)
+            | some o ↦ next (beq b o) s
+            ]
+            ≡ true
+          → (s' : Known) × Related job it env final s' st × (next (not (eqb x 0)) s' ≡ true)
+      go (some o) e h =
+          let is = decide-sound env r.start r.world.near.words s.facts test o r.world.learned e in
+          (s, r, rw (held, is, bit_back (beq b o)) h)
+      go none e h =
+          both_ways (outcome env r.start test) refl (and_left _ (next (not b) (learn test false s)) h)
+            (and_right (next b (learn test true s)) _ h)
+  fork-sound _ s next st x r h held = absurd (grind_qf h)

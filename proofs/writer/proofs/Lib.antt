@@ -1,0 +1,233 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.writer.crate.needs use
+    writer-impl-Writer-section-returns-goal, writer-impl-Writer-signed-digits-init-goal,
+    writer-impl-Writer-signed-digits-preserved-goal,
+    writer-impl-Writer-signed-returns-then-low-ge64-clause-number-goal, writer-impl-Writer-sized-returns-goal,
+    writer-impl-Writer-unsigned-loop-number-init-goal, writer-impl-Writer-unsigned-loop-number-preserved-goal,
+    writer-impl-Writer-unsigned-returns-clause-number-goal
+from Rattle.writer.specs use Begins, HasRoom, counted, numbered, section, signed, sized, unsigned
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], bit_and, bit_or, drop, inl, inr, length, pos, refl, take, ℤ, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌,
+    ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Integer use floor_div, neg_ℤ, negsuc, positive_part
+from RattleIntegers.Proofs.Integer use integers
+from native.Bits use bit_and-two-pow-sub-one, bit_or_comm, mul-two-pow-bit_or
+from native.List use drop-append_of_le, elements, length-append, lengths, take-append_of_le, take_of_length-le
+from native.Nat use pow-succ'
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- One digit
+
+flag : (low : ℕ) → low < 128 → bit_or low 128 ≡ 128 + low
+flag low small = bit_or_comm low 128 ∙ mul-two-pow-bit_or 7 1 low small
+
+digit : (n : ℕ) → bit_or (bit_and n 127) 128 ≡ 128 + n % 128
+digit n = ap (λ low. bit_or low 128) (bit_and-two-pow-sub-one 7 n) ∙ flag (n % 128) omega
+
+one_more : (n : ℕ) (bytes rest : List ℕ)
+    → unsigned bytes ≡ Some (n / 128 , rest)
+    → unsigned (bit_or (bit_and n 127) 128 ∷ bytes) ≡ Some (n , rest)
+one_more n bytes rest reads =
+    let whole : (128 + n % 128 - 128) + 128 * (n / 128) ≡ n = omega in
+    rw (digit n, reads) (grind_qf whole)
+
+last : (n : ℕ) (rest : List ℕ) → n < 128 → unsigned (n ∷ rest) ≡ Some (n , rest)
+last n rest small = grind_qf small
+
+-- A number with a sign is its low digit and 128 times the rest.
+abbrev Splits : (n next : ℤ) (low : ℕ) → Type 0
+Splits n next low = (low < 128) × (n ≡ pos low +ℤ pos 128 *ℤ next)
+
+splits : (n next : ℤ) (low : ℕ)
+    → next ≡ floor_div n 128
+    → low ≡ positive_part (n -ℤ next *ℤ pos 128)
+    → Splits n next low
+splits (pos m) next low next_is low_is = (omega (integers, next_is, low_is), omega (integers, next_is, low_is))
+splits (negsuc m) next low next_is low_is = (omega (integers, next_is, low_is), omega (integers, next_is, low_is))
+
+one_more_signed : (n next : ℤ) (low : ℕ) (bytes rest : List ℕ)
+    → Splits n next low
+    → signed bytes ≡ Some (next , rest)
+    → signed (bit_or low 128 ∷ bytes) ≡ Some (n , rest)
+one_more_signed n next low bytes rest (small , split) reads =
+    let whole : pos (128 + low - 128) +ℤ pos 128 *ℤ next ≡ n = omega (integers, split) in
+    rw (flag low small, reads) (grind_qf whole)
+
+last_above : (n next : ℤ) (low : ℕ) (rest : List ℕ)
+    → Splits n next low → next ≡ pos 0 → low < 64 → signed (low ∷ rest) ≡ Some (n , rest)
+last_above n next low rest (small , split) next_is below =
+    let whole : pos low ≡ n = omega (integers, split, next_is) in
+    grind_qf (whole, below, small)
+
+last_below : (n next : ℤ) (low : ℕ) (rest : List ℕ)
+    → Splits n next low → next ≡ neg_ℤ (pos 1) → 64 ≤ low → signed (low ∷ rest) ≡ Some (n , rest)
+last_below n next low rest (small , split) next_is above =
+    let whole : pos low -ℤ pos 128 ≡ n = omega (integers, split, next_is) in
+    grind_qf (whole, above, small)
+
+-- ---- How many digits are left
+
+fewer : (room n : ℕ) → 128 ≤ n → n < 128 ^ room → (1 < room) × (n / 128 < 128 ^ (room - 1))
+fewer zero n large fits = absurd omega
+fewer (suc zero) n large fits = absurd omega
+fewer (suc (suc room)) n large fits =
+    let next = pow-succ' 128 (suc room) in
+    let less : n / 128 < 128 ^ suc room = omega (next, fits) in
+    let same : suc (suc room) - 1 ≡ suc room = omega in
+    (omega, rw same less)
+
+fewer_signed : (room : ℕ) (n next : ℤ) (low : ℕ)
+    → Splits n next low
+    → (¬ (next ≡ pos 0)) ⊎ (64 ≤ low)
+    → (¬ (next ≡ neg_ℤ (pos 1))) ⊎ (low < 64)
+    → HasRoom room n
+    → (0 < room) × HasRoom (room - 1) next
+fewer_signed zero n next low (small , split) not_above not_below (from , to) =
+    absurd (elim not_above [
+      | inl a ↦ elim not_below [ inl b ↦ grind (integers, split, a, b, from, to) | inr b ↦ grind (integers, split, a, b, from, to) ]
+      | inr a ↦ elim not_below [ inl b ↦ grind (integers, split, a, b, from, to) | inr b ↦ omega (a, b) ]
+    ])
+fewer_signed (suc room) n next low (small , split) _ _ (from , to) =
+    let power = pow-succ' 128 room in
+    let same : suc room - 1 ≡ room = omega in
+    let less : HasRoom room next = (omega (integers, split, power, from), omega (integers, split, power, to)) in
+    (omega, rw same less)
+
+-- ---- What is written so far
+
+grown : {A : Type 0} {read : List ℕ → Option (A × List ℕ)} {value left next : A} {old now new : List ℕ} (byte : ℕ)
+    → Begins read value left old now
+    → new ≡ now ++ [ byte ]
+    → ((bytes rest : List ℕ) → read bytes ≡ Some (next , rest) → read (byte ∷ bytes) ≡ Some (left , rest))
+    → Begins read value next old new
+grown {read = read} byte before pushed reads = record {
+  written = before.written ++ [ byte ];
+  appends = pushed ∙ ap (λ xs. xs ++ [ byte ]) before.appends ∙ append_assoc _ before.written [ byte ];
+  goes_on = λ bytes rest it.
+      ap read (append_assoc before.written [ byte ] bytes) ∙ before.goes_on (byte ∷ bytes) rest (reads bytes rest it);
+}
+
+pub writer-impl-Writer-unsigned-loop-number-init {𝓁} : writer-impl-Writer-unsigned-loop-number-init-goal {𝓁}
+writer-impl-Writer-unsigned-loop-number-init known =
+    ( record { written = []; appends = sym (append-nil _); goes_on = λ _ _ reads. reads; }
+    , λ n some fits.
+        let old = length known.args.self.old.bytes in
+        let same : old + n - old ≡ n = omega in
+        (omega, rw same fits))
+
+pub writer-impl-Writer-unsigned-loop-number-preserved {𝓁} : writer-impl-Writer-unsigned-loop-number-preserved-goal {𝓁}
+writer-impl-Writer-unsigned-loop-number-preserved known =
+    let number = known.loop-number.number in
+    let (before , sizes) = known.loop-number.invariant in
+    let old = length known.args.self.old.bytes in
+    let now = length known.loop-number.self.bytes in
+    let pushed = known.byte.ensures.value in
+    let one : length known.borrow-byte.new.bytes ≡ now + 1 = ap length pushed ∙ length-append _ _ in
+    ( grown (bit_or (bit_and number 127) 128) before pushed
+        λ bytes rest reads. one_more number bytes rest (rw known.number.is at reads)
+    , λ n some fits.
+        let (inside , small) = sizes n some fits in
+        let (more , less) = fewer (old + n - now) number known.loop-number-test.is small in
+        let same : old + n - (now + 1) ≡ old + n - now - 1 = omega in
+        (omega (one, more), rw (one, same, known.number.is) less))
+
+pub writer-impl-Writer-unsigned-returns-clause-number {𝓁} : writer-impl-Writer-unsigned-returns-clause-number-goal {𝓁}
+writer-impl-Writer-unsigned-returns-clause-number known =
+    let number = known.loop-number.number in
+    let (before , _) = known.loop-number.invariant in
+    record {
+      written = before.written ++ [ number ];
+      appends = known.byte-2.ensures.value ∙ ap (λ xs. xs ++ [ number ]) before.appends ∙ append_assoc _ before.written [ number ];
+      reads_back = λ rest.
+          ap unsigned (append_assoc before.written [ number ] rest)
+          ∙ before.goes_on (number ∷ rest) rest (last number rest known.loop-number-test.is);
+    }
+
+pub writer-impl-Writer-signed-digits-init {𝓁} : writer-impl-Writer-signed-digits-init-goal {𝓁}
+writer-impl-Writer-signed-digits-init known =
+    ( record { written = []; appends = sym (append-nil _); goes_on = λ _ _ reads. reads; }
+    , λ n room.
+        let old = length known.args.self.old.bytes in
+        let same : old + n - old ≡ n = omega in
+        (omega, rw same room))
+
+pub writer-impl-Writer-signed-digits-preserved {𝓁} : writer-impl-Writer-signed-digits-preserved-goal {𝓁}
+writer-impl-Writer-signed-digits-preserved known =
+    let number = known.digits.number in
+    let next = known.next.result in
+    let low = known.low.result in
+    let (before , sizes) = known.digits.invariant in
+    let split = splits number next low known.next.is known.low.is in
+    let old = length known.args.self.old.bytes in
+    let now = length known.digits.self.bytes in
+    let pushed = known.byte-2.ensures.value in
+    let one : length known.borrow-byte-2.new.bytes ≡ now + 1 = ap length pushed ∙ length-append _ _ in
+    let not_above : (¬ (next ≡ pos 0)) ⊎ (64 ≤ low) =
+      elim known.not-then-next-eq0.branch [ inl way ↦ inl way.if-next-eq0.is | inr way ↦ inr way.if-low-lt64.is ] in
+    let not_below : (¬ (next ≡ neg_ℤ (pos 1))) ⊎ (low < 64) =
+      elim known.not-then-next-eq.branch [ inl way ↦ inl way.if-next-eq.is | inr way ↦ inr way.if-low-ge64.is ] in
+    ( grown (bit_or low 128) before pushed λ bytes rest reads. one_more_signed number next low bytes rest split reads
+    , λ n room.
+        let (inside , fits) = sizes n room in
+        let (more , less) = fewer_signed (old + n - now) number next low split not_above not_below fits in
+        let same : old + n - (now + 1) ≡ old + n - now - 1 = omega in
+        (omega (one, more), rw (one, same) less))
+
+pub writer-impl-Writer-signed-returns-then-low-ge64-clause-number {𝓁} :
+    writer-impl-Writer-signed-returns-then-low-ge64-clause-number-goal {𝓁}
+writer-impl-Writer-signed-returns-then-low-ge64-clause-number known =
+    let number = known.digits.number in
+    let next = known.next.result in
+    let low = known.low.result in
+    let (before , _) = known.digits.invariant in
+    let split = splits number next low known.next.is known.low.is in
+    let ends : (rest : List ℕ) → signed (low ∷ rest) ≡ Some (number , rest) =
+      λ rest. elim known.after-if-next-eq0-2.branch [
+        | inl way ↦ last_above number next low rest split way.if-next-eq0.is way.if-low-lt64.is
+        | inr way ↦ last_below number next low rest split way.if-next-eq.is way.if-low-ge64.is
+      ] in
+    record {
+      written = before.written ++ [ low ];
+      appends = known.byte.ensures.value ∙ ap (λ xs. xs ++ [ low ]) before.appends ∙ append_assoc _ before.written [ low ];
+      reads_back = λ rest.
+          ap signed (append_assoc before.written [ low ] rest) ∙ before.goes_on (low ∷ rest) rest (ends rest);
+    }
+
+-- ---- Bytes after their count
+
+cut : (bytes rest : List ℕ) → counted (Some (length bytes , bytes ++ rest)) ≡ Some (bytes , rest)
+cut bytes rest =
+    let long : length bytes ≤ length (bytes ++ rest) = omega (length-append bytes rest) in
+    let front : take (length bytes) (bytes ++ rest) ≡ bytes =
+      take-append_of_le (length bytes) bytes rest omega ∙ take_of_length-le bytes {i = length bytes} omega in
+    let back : drop (length bytes) (bytes ++ rest) ≡ rest =
+      drop-append_of_le (length bytes) bytes rest omega ∙ grind (elements, lengths) in
+    grind_qf (long, front, back)
+
+pub writer-impl-Writer-sized-returns {𝓁} : writer-impl-Writer-sized-returns-goal {𝓁}
+writer-impl-Writer-sized-returns known =
+    let bytes = known.args.bytes.now in
+    let count = rw known.len.ensures.value at known.unsigned.ensures.number in
+    record {
+      written = count.written ++ bytes;
+      appends = known.raw.ensures.value ∙ ap (λ xs. xs ++ bytes) count.appends ∙ append_assoc _ count.written bytes;
+      reads_back = λ rest.
+          ap sized (append_assoc count.written bytes rest)
+          ∙ ap counted (count.reads_back (bytes ++ rest))
+          ∙ cut bytes rest;
+    }
+
+pub writer-impl-Writer-section-returns {𝓁} : writer-impl-Writer-section-returns-goal {𝓁}
+writer-impl-Writer-section-returns known =
+    let id = known.args.id in
+    let body = known.sized.ensures.value in
+    record {
+      written = id ∷ body.written;
+      appends = body.appends ∙ ap (λ xs. xs ++ body.written) known.byte.ensures.value ∙ append_assoc _ [ id ] body.written;
+      reads_back = λ rest. ap (numbered id) (body.reads_back rest);
+    }

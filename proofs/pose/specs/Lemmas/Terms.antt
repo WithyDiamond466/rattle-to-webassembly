@@ -1,0 +1,227 @@
+-- The checker's formulas for floats, and what it learns from tests, mean what they say.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.pose.specs.Check use
+    Fact, Test, below, compared, decide, has, known, least, less, limit, most, put_term, same_num, same_one, same_term, same_test,
+    same_two, settle, steady, under, variable
+from Rattle.pose.specs.Lemmas.Numbers use by_test, count-put, same_num-sound
+from Rattle.pose.specs.Plan use
+    Arrays, Env, Num, One, Term, Two, bind, bits, count, eval, fetch, from_num, given, if_below, if_less, lit, one,
+    read, term, two
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float
+from native.Bool use ltb
+from native.Nat use mul-le-mul_left
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub same_one-sound : (f g : One) → same_one f g ≡ true → f ≡ g
+unfolding same_one
+same_one-sound f g h = grind_qf h
+
+pub same_two-sound : (f g : Two) → same_two f g ≡ true → f ≡ g
+unfolding same_two
+same_two-sound f g h = grind_qf h
+
+pub same_term-sound : (t u : Term) → same_term t u ≡ true → t ≡ u
+unfolding same_term
+same_term-sound (read x i) (read y j) h = grind (h, same_num-sound i j)
+same_term-sound (given x) (given y) h = grind h
+same_term-sound (bits x) (bits y) h = grind h
+same_term-sound (from_num m) (from_num n) h = grind (h, same_num-sound m n)
+same_term-sound (one f t) (one g u) h = grind (h, same_one-sound f g, same_term-sound t u)
+same_term-sound (two f t t') (two g u u') h =
+    grind (h, same_two-sound f g, same_term-sound t u, same_term-sound t' u')
+same_term-sound _ _ h = absurd (grind_qf h)
+
+pub same_test-sound : (t u : Test) → same_test t u ≡ true → t ≡ u
+unfolding same_test
+same_test-sound (less m n) (less m' n') h = grind (h, same_num-sound m m', same_num-sound n n')
+same_test-sound (below t u) (below t' u') h = grind (h, same_term-sound t t', same_term-sound u u')
+same_test-sound (less _ _) (below _ _) h = absurd (grind_qf h)
+same_test-sound (below _ _) (less _ _) h = absurd (grind_qf h)
+
+pub eval-put : (env : Env) (a : Arrays) (x : ℕ) (m : Num) (t : Term)
+    → eval env a (put_term x m t) ≡ eval (bind x (count env m) env) a t
+unfolding eval put_term
+eval-put env a x m (read y i) = rw (count-put env x m i) refl
+eval-put env a x m (given y) = refl
+eval-put env a x m (bits b) = refl
+eval-put env a x m (from_num n) = rw (count-put env x m n) refl
+eval-put env a x m (one f t) = rw (eval-put env a x m t) refl
+eval-put env a x m (two f t u) = rw (eval-put env a x m t, eval-put env a x m u) refl
+eval-put env a x m (if_less n n' t u) =
+    rw (count-put env x m n, count-put env x m n', eval-put env a x m t, eval-put env a x m u) refl
+eval-put env a x m (if_below y z t u) =
+    rw (eval-put env a x m y, eval-put env a x m z, eval-put env a x m t, eval-put env a x m u) refl
+
+-- Two states of the arrays that agree in the arrays `kept`.
+abbrev pub Agree : List ℕ → (a b : Arrays) → Type 0
+Agree kept a b = (x : ℕ) → has kept x ≡ true → a x ≡ b x
+
+pub eval-steady :
+    (env : Env) (a b : Arrays) (kept : List ℕ) (t : Term) → Agree kept a b → steady kept t ≡ true → eval env a t ≡ eval env b t
+unfolding eval steady
+eval-steady env a b kept (read x i) same h = ap (λ (f : ℕ → Float). f (count env i)) (same x h)
+eval-steady env a b kept (given _) same h = refl
+eval-steady env a b kept (bits _) same h = refl
+eval-steady env a b kept (from_num _) same h = refl
+eval-steady env a b kept (one f t) same h = rw (eval-steady env a b kept t same h) refl
+eval-steady env a b kept (two f t u) same h = grind (h, eval-steady env a b kept t same, eval-steady env a b kept u same)
+eval-steady env a b kept (if_less _ _ _ _) same h = absurd (grind_qf h)
+eval-steady env a b kept (if_below _ _ _ _) same h = absurd (grind_qf h)
+
+-- ---- Facts
+
+-- Every number has 32 bits.
+pub record Words (env : Env) : Type 0 where
+  pub vars : (x : ℕ) → env.vars x < 2 ^ 32
+  pub wholes : (j : ℕ) → env.wholes j < 2 ^ 32
+
+mod _ (env : Env) (a : Arrays) where
+  abbrev pub outcome : Test → Bool
+  outcome (less m n) = ltb (count env m) (count env n)
+  outcome (below t u) = lt (eval env a t) (eval env a u)
+
+  abbrev pub Facts : List Fact → Type 0
+  Facts [] = Unit {0}
+  Facts (f ∷ facts) = (outcome f.test ≡ f.holds) × Facts facts
+
+  mod _ (words : Words env) where
+    under-sound : (n : Num) (x : ℕ) → x < 2 ^ 32 → x < count env n → x ≤ under n
+    unfolding under
+    under-sound (lit n) x _ h = omega
+    under-sound (term c y (lit m)) x small h = grind (words.vars y, h, small)
+    under-sound (term c y (term _ _ _)) x h _ = omega
+    under-sound (term c y (fetch _ _ _)) x h _ = omega
+    under-sound (fetch c i n) x h _ = omega
+
+    limit-sound : (facts : List Fact) (n : Num)
+        → Facts facts
+        → count env n < 2 ^ 32
+        → count env n ≤ limit facts n
+    unfolding limit
+    limit-sound [] n h small = omega
+    limit-sound (record { test = less m m'; holds = true } ∷ facts) n h small =
+        by_test (same_num m n)
+          (λ e.
+            let is : m ≡ n = same_num-sound m n e in
+            let below_it : count env n < count env m' = rw (← is) (grind only h.0) in
+            rw e (under-sound m' (count env n) small below_it))
+          λ e. rw e (limit-sound facts n h.1 small)
+    limit-sound (record { test = less m m'; holds = false } ∷ facts) n h small =
+        limit-sound facts n h.1 small
+    limit-sound (record { test = below _ _; holds = _ } ∷ facts) n h small =
+        limit-sound facts n h.1 small
+
+    pub most-sound : (facts : List Fact) (n : Num) → Facts facts → count env n ≤ most facts n
+    unfolding most
+    most-sound facts (lit n) h = omega
+    most-sound facts (term c x n) h = 
+        let part = limit-sound facts (variable x) h (omega (words.vars x)) in
+        let bigger : c * env.vars x ≤ c * limit facts (variable x) = mul-le-mul_left c (omega part) in
+        omega (bigger, most-sound facts n h)
+    most-sound facts (fetch c i n) h = 
+        let part = limit-sound facts (fetch 1 i (lit 0)) h (omega (words.wholes (count env i))) in
+        let bigger : c * env.wholes (count env i) ≤ c * limit facts (fetch 1 i (lit 0)) =
+          mul-le-mul_left c (omega part) in
+        omega (bigger, most-sound facts n h)
+
+    pub least-sound : (n : Num) → least n ≤ count env n
+    unfolding least
+    least-sound (lit m) = omega
+    least-sound (term c x n) = omega (least-sound n)
+    least-sound (fetch c i n) = omega (least-sound n)
+
+    known-sound : (facts : List Fact) (t : Test) (b : Bool)
+        → Facts facts
+        → known facts t ≡ some b
+        → outcome t ≡ b
+    unfolding known
+    known-sound [] t b h e = absurd (grind_qf e)
+    known-sound (f ∷ facts) t b h e = 
+        by_test (same_test f.test t)
+          (λ same. grind only (e, same, same_test-sound f.test t same, h.0))
+          λ other. let e' = rw other at e in known-sound facts t b h.1 e'
+
+    compared-sound : (facts : List Fact) (t : Test) (b : Bool)
+        → Facts facts
+        → compared facts t ≡ some b
+        → outcome t ≡ b
+    unfolding compared
+    compared-sound facts (less m n) b h e = 
+        by_test (same_num m n)
+          (λ same. grind only (e, same, same_num-sound m n same))
+          λ _.
+            grind only
+              (e, most-sound facts m h, most-sound facts n h, least-sound m, least-sound n,
+                same_num-sound m n)
+    compared-sound facts (below _ _) b h e = absurd (grind_qf e)
+
+    pub decide-sound : (facts : List Fact) (t : Test) (b : Bool)
+        → Facts facts
+        → decide facts t ≡ some b
+        → outcome t ≡ b
+    unfolding decide
+    decide-sound facts t b h e = go (known facts t) refl e
+      where
+        go : (r : Option Bool)
+            → known facts t ≡ r
+            → (elim r [ some b ↦ some b | none ↦ compared facts t ]) ≡ some b
+            → outcome t ≡ b
+        go (some c) k e = known-sound facts t b h (k ∙ e)
+        go none k e = compared-sound facts t b h e
+
+    pub settle-sound :
+        (facts : List Fact) (t : Term) → Facts facts → eval env a (settle facts t) ≡ eval env a t
+    unfolding eval settle
+    settle-sound facts (read _ _) h = refl
+    settle-sound facts (given _) h = refl
+    settle-sound facts (bits _) h = refl
+    settle-sound facts (from_num _) h = refl
+    settle-sound facts (one f t) h = rw (settle-sound facts t h) refl
+    settle-sound facts (two f t u) h = rw (settle-sound facts t h, settle-sound facts u h) refl
+    settle-sound facts (if_less m n t u) h =
+        go (decide facts (less m n)) refl (settle-sound facts t h) (settle-sound facts u h)
+      where
+        go : (r : Option Bool)
+            → decide facts (less m n) ≡ r
+            → eval env a (settle facts t) ≡ eval env a t
+            → eval env a (settle facts u) ≡ eval env a u
+            → eval env a
+                (elim r [
+                  | some true ↦ settle facts t
+                  | some false ↦ settle facts u
+                  | none ↦ if_less m n t u
+                ])
+              ≡ cond (ltb (count env m) (count env n)) (eval env a t) (eval env a u)
+        go (some true) k t' u' =
+            let is : ltb (count env m) (count env n) ≡ true = decide-sound facts (less m n) true h k in
+            rw (is, t') refl
+        go (some false) k t' u' =
+            let is : ltb (count env m) (count env n) ≡ false = decide-sound facts (less m n) false h k in
+            rw (is, u') refl
+        go none k _ _ = refl
+    settle-sound facts (if_below x y t u) h =
+        go (decide facts (below x y)) refl (settle-sound facts t h) (settle-sound facts u h)
+      where
+        go : (r : Option Bool)
+            → decide facts (below x y) ≡ r
+            → eval env a (settle facts t) ≡ eval env a t
+            → eval env a (settle facts u) ≡ eval env a u
+            → eval env a
+                (elim r [
+                  | some true ↦ settle facts t
+                  | some false ↦ settle facts u
+                  | none ↦ if_below x y t u
+                ])
+              ≡ cond (lt (eval env a x) (eval env a y)) (eval env a t) (eval env a u)
+        go (some true) k t' u' =
+            let is : lt (eval env a x) (eval env a y) ≡ true = decide-sound facts (below x y) true h k in
+            rw (is, t') refl
+        go (some false) k t' u' =
+            let is : lt (eval env a x) (eval env a y) ≡ false = decide-sound facts (below x y) false h k in
+            rw (is, u') refl
+        go none k _ _ = refl

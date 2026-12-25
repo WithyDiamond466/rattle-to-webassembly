@@ -1,0 +1,216 @@
+-- Reads a finished module's bytes, as the standard's chapter 5 lays them out. What the pose modules don't have
+-- (imports, tables, data, a start function, other instructions) gives `none`, so nothing is said about such a module.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.pose.specs.Wasm use
+    Binary, Code, Function, Module, Unary, binary, block, br, br_if, call, const, end, f32_add, f32_convert_i32_u,
+    f32_copysign, f32_div, f32_lt, f32_mul, f32_neg, f32_sqrt, f32_sub, f32_trunc, f32x4_add, f32x4_extract_lane,
+    f32x4_mul, f32x4_splat, global_get, global_set, i32_add, i32_and, i32_eqz, i32_lt_u, i32_mul, i32_shl, i32_sub,
+    i32_wrap_i64, i64_add, i64_extend_i32_u, i64_lt_u, if_else, load, local_get, local_set, local_tee, loop, reinterpret,
+    return, store, unary, unreachable, v128_load, v128_store
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use cond, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+-- What was read, and the bytes after it.
+abbrev pub Reader : Type 0 → Type 0
+Reader A = List ℕ → Option (A × List ℕ)
+
+abbrev pub give : {A : Type 0} → A → Reader A
+give a bytes = some (a , bytes)
+
+abbrev pub refuse : {A : Type 0} → Reader A
+refuse _ = none
+
+abbrev pub after : {A B : Type 0} → Reader A → (A → Reader B) → Reader B
+after read next bytes = elim (read bytes) [ none ↦ none | some (a , rest) ↦ next a rest ]
+
+abbrev pub byte : Reader ℕ
+byte [] = none
+byte (b ∷ rest) = some (b , rest)
+
+abbrev pub expect : {A : Type 0} → ℕ → Reader A → Reader A
+expect wanted next = after byte λ b. cond (eqb b wanted) next refuse
+
+-- The same bytes, for a number changed by `f`.
+abbrev pub changed : Option (ℕ × List ℕ) → (ℕ → ℕ) → Option (ℕ × List ℕ)
+changed none _ = none
+changed (some (n , rest)) f = some (f n , rest)
+
+-- LEB128: seven bits in each byte, the lowest first, and 128 more in all but the last.
+abbrev pub unsigned : Reader ℕ
+unsigned [] = none
+unsigned (b ∷ rest) = cond (ltb b 128) (some (b , rest)) (changed (unsigned rest) λ n. b - 128 + 128 * n)
+
+-- With a sign, which the last byte's bit 6 repeats upward. Gives the number modulo `size`.
+abbrev pub signed : ℕ → Reader ℕ
+signed size [] = none
+signed size (b ∷ rest) =
+    cond (ltb b 128) (some (cond (ltb b 64) b (b + size - 128) , rest))
+      (changed (signed size rest) λ n. (b - 128 + 128 * n) % size)
+
+abbrev pub items : {A : Type 0} → Reader A → ℕ → Reader (List A)
+items read zero = give []
+items read (suc n) = after read λ a. after (items read n) λ l. give (a ∷ l)
+
+abbrev pub vector : {A : Type 0} → Reader A → Reader (List A)
+vector read = after unsigned (items read)
+
+-- A part that begins with its own length, and is read to its last byte.
+abbrev pub sized : {A : Type 0} → Reader A → Reader A
+sized read = after unsigned λ n bytes.
+    cond (leb n (length bytes))
+      (elim (read (take n bytes)) [ some (a , []) ↦ some (a , drop n bytes) | _ ↦ none ]) none
+
+-- ---- Code
+
+abbrev pub unaries : List (ℕ × Unary)
+unaries =
+    (0x45 , i32_eqz) ∷ (0x8c , f32_neg) ∷ (0x8f , f32_trunc) ∷ (0x91 , f32_sqrt) ∷ (0xa7 , i32_wrap_i64)
+    ∷ (0xad , i64_extend_i32_u) ∷ (0xb3 , f32_convert_i32_u) ∷ (0xbc , reinterpret) ∷ (0xbe , reinterpret) ∷ []
+
+abbrev pub binaries : List (ℕ × Binary)
+binaries =
+    (0x94 , f32_mul) ∷ (0x92 , f32_add) ∷ (0x93 , f32_sub) ∷ (0x6a , i32_add) ∷ (0x74 , i32_shl) ∷ (0x6c , i32_mul)
+    ∷ (0x54 , i64_lt_u) ∷ (0x7c , i64_add) ∷ (0x49 , i32_lt_u) ∷ (0x5d , f32_lt) ∷ (0x95 , f32_div)
+    ∷ (0x98 , f32_copysign) ∷ (0x6b , i32_sub) ∷ (0x71 , i32_and) ∷ []
+
+-- Those with one number after them.
+abbrev pub indexed : List (ℕ × (ℕ → Code → Code))
+indexed =
+    (0x20 , local_get) ∷ (0x21 , local_set) ∷ (0x22 , local_tee) ∷ (0x0c , br) ∷ (0x0d , br_if) ∷ (0x10 , call)
+    ∷ (0x23 , global_get) ∷ (0x24 , global_set) ∷ []
+
+-- `i32.load`, `f32.load` and `f32.store`, which have an alignment and an offset. The alignment is only a hint.
+abbrev pub moves : List (ℕ × (ℕ → Code → Code))
+moves = (0x28 , load) ∷ (0x2a , load) ∷ (0x38 , store) ∷ []
+
+abbrev pub search : {A B : Type 0} → List (ℕ × A) → ℕ → (A → B) → B → B
+search [] _ _ other = other
+search ((n , a) ∷ l) wanted found other = cond (eqb n wanted) (found a) (search l wanted found other)
+
+abbrev pub four_bytes : Reader ℕ
+four_bytes = after byte λ a. after byte λ b. after byte λ c. after byte λ d.
+    give (a + 2 ^ 8 * b + 2 ^ 16 * c + 2 ^ 24 * d)
+
+-- The vector instructions, after the byte 0xfd: two that move 16 bytes, two that work on lanes, `f32x4.splat`, and
+-- `f32x4.extract_lane` with the lane's number.
+abbrev pub vector_moves : List (ℕ × (ℕ → Code → Code))
+vector_moves = (0 , v128_load) ∷ (11 , v128_store) ∷ []
+
+abbrev pub vector_binaries : List (ℕ × Binary)
+vector_binaries = (228 , f32x4_add) ∷ (230 , f32x4_mul) ∷ []
+
+abbrev pub vector_code : {A : Type 0} → ((Code → Code) → Reader A) → Reader A
+vector_code rest = after unsigned λ op.
+    search vector_binaries op (λ b. rest (binary b))
+      (search vector_moves op (λ make. after unsigned λ _. after unsigned λ offset. rest (make offset))
+        (cond (eqb op 19) (rest (unary f32x4_splat))
+          (cond (eqb op 31)
+            (after byte λ k. cond (ltb k 4) (rest (unary (f32x4_extract_lane k))) refuse) refuse)))
+
+-- Code up to an `end` or an `else`, and which of the two it was. `n` is more than the bytes left.
+abbrev pub code : ℕ → Reader (Code × ℕ)
+code zero = refuse
+code (suc n) =
+    let rest : (Code → Code) → Reader (Code × ℕ) = λ f. after (code n) λ (c , last). give (f c , last) in
+    let body : (Code → ℕ → Reader (Code × ℕ)) → Reader (Code × ℕ) =
+      λ next. expect 0x40 (after (code n) λ (c , last). next c last) in
+    after byte λ op.
+      search indexed op (λ make. after unsigned λ x. rest (make x))
+        (search binaries op (λ b. rest (binary b))
+          (search moves op (λ make. after unsigned λ _. after unsigned λ offset. rest (make offset))
+            (search unaries op (λ u. rest (unary u))
+              (cond (eqb op 0x0b || eqb op 0x05) (give (end , op))
+                (cond (eqb op 0x41) (after (signed (2 ^ 32)) λ x. rest (const x))
+                  (cond (eqb op 0x42) (after (signed (2 ^ 64)) λ x. rest (const x))
+                    (cond (eqb op 0x43) (after four_bytes λ x. rest (const x))
+                      (cond (eqb op 0x02) (body λ c last. cond (eqb last 0x0b) (rest (block c)) refuse)
+                        (cond (eqb op 0x03) (body λ c last. cond (eqb last 0x0b) (rest (loop c)) refuse)
+                          (cond (eqb op 0x04)
+                            (body λ c last.
+                              cond (eqb last 0x0b) (rest (if_else c end))
+                                (after (code n) λ (d , last'). cond (eqb last' 0x0b) (rest (if_else c d)) refuse))
+                            (cond (eqb op 0x0f) (rest return)
+                              (cond (eqb op 0x00) (rest unreachable)
+                                (cond (eqb op 0xfd) (vector_code rest) refuse)))))))))))))
+
+-- ---- The sections, each at most once and in this order
+
+abbrev pub valtype : Reader ℕ
+valtype = after byte λ t. cond (leb 0x7b t && leb t 0x7f) (give t) refuse
+
+-- What a function takes and gives, which has to be one value.
+abbrev pub signature : Reader (List ℕ × List ℕ)
+signature =
+    expect 0x60 (after (vector valtype) λ params. after (vector valtype) λ results.
+      cond (eqb (length results) 1) (give (params , results)) refuse)
+
+-- Whether a global can change, and its first value.
+abbrev pub global : Reader (ℕ × ℕ)
+global =
+    after valtype λ _. after byte λ changes.
+      expect 0x41 (after (signed (2 ^ 32)) λ x. expect 0x0b (give (changes , x)))
+
+abbrev pub export : Reader (List ℕ × ℕ × ℕ)
+export = after (vector byte) λ name. after byte λ kind. after unsigned λ index. give (name , kind , index)
+
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (n ∷ l) = n + total l
+
+-- A function without its type: how many other locals, and the body.
+abbrev pub function : Reader (ℕ × Code)
+function =
+    sized (after (vector (after unsigned λ n. after valtype λ _. give n)) λ counts. λ bytes.
+      after (code (suc (length bytes))) (λ (c , last). cond (eqb last 0x0b) (give (total counts , c)) refuse) bytes)
+
+abbrev pub section : {A B : Type 0} → ℕ → Reader A → (A → Reader B) → Reader B
+section id read next = expect id (after (sized read) next)
+
+-- Each body with its type.
+abbrev pub join : List (List ℕ × List ℕ) → List ℕ → List (ℕ × Code) → Option (List Function)
+join signatures [] [] = some []
+join signatures (t ∷ types) ((locals , body) ∷ l) =
+    elim (get_elem? signatures t) [
+    | none ↦ none
+    | some (takes , gives) ↦ elim (join signatures types l) [
+        none ↦ none
+      | some fs ↦ some (record { takes = takes; gives = gives; locals = locals; body = body } ∷ fs)
+      ]
+    ]
+join _ _ _ = none
+
+abbrev pub header : List ℕ
+header = 0x00 ∷ 0x61 ∷ 0x73 ∷ 0x6d ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ []
+
+abbrev pub starts : {A : Type 0} → List ℕ → Reader A → Reader A
+starts [] next = next
+starts (b ∷ l) next = expect b (starts l next)
+
+-- One memory, with its first size in pages and no largest one.
+abbrev pub memory : Reader ℕ
+memory = expect 1 (expect 0 unsigned)
+
+abbrev pub binary_module : Reader Module
+binary_module =
+    starts header
+      (section 1 (vector signature) λ signatures. section 3 (vector unsigned) λ types. section 5 memory λ pages.
+        section 6 (vector global) λ globals. section 7 (vector export) λ exports.
+          section 10 (vector function) λ bodies.
+            elim (join signatures types bodies) [
+              none ↦ refuse
+            | some fs ↦ give (record {
+                functions = fs;
+                globals = map (λ g. g.1) globals;
+                mutable = map (λ g. g.0) globals;
+                pages = pages;
+                exports = exports;
+              })
+            ])
+
+-- The whole of the bytes.
+unfoldable pub decode : List ℕ → Option Module
+decode bytes = elim (binary_module bytes) [ some (m , []) ↦ some m | _ ↦ none ]

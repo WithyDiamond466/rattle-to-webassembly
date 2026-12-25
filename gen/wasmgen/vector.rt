@@ -1,0 +1,919 @@
+//! Vectors of 16 bytes, as wasm's `v128`, and of 32 or 64 bytes as two or four of those.
+//!
+//! A vector of `bool` is held as a mask, with every bit of a lane set if it is true.
+
+use crate::ValType;
+use crate::function::{Builder, Outcome, Value, unsupported};
+use crate::graph::{Kind, NodeId};
+use crate::numeric::{Scalar, scalar};
+use crate::types::{Leaf, Part};
+use mir::{BinaryOp, Mask, Mode, Operand, Rounding, Rvalue, Ty, UnaryOp, VectorOp};
+
+const V128: ValType = ValType::V128;
+
+/// How a vector's lanes are used.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Lanes {
+    ty: Ty,
+    pub(crate) count: u32,
+    is_float: bool,
+    is_signed: bool,
+}
+
+impl Lanes {
+    fn width(self) -> u32 {
+        128 / self.count
+    }
+
+    /// 0 for bytes, 1 for 16 bits, 2 for 32, 3 for 64.
+    fn step(self) -> u32 {
+        self.width().trailing_zeros() - 3
+    }
+
+    fn splat(self) -> u32 {
+        if self.is_float { 0xFD0011 + self.step() } else { 0xFD000F + self.step() }
+    }
+
+    fn extract(self) -> u32 {
+        match (self.step(), self.is_float, self.is_signed) {
+            (0, _, true) => 0xFD0015,
+            (0, _, false) => 0xFD0016,
+            (1, _, true) => 0xFD0018,
+            (1, _, false) => 0xFD0019,
+            (2, false, _) => 0xFD001B,
+            (_, false, _) => 0xFD001D,
+            (2, true, _) => 0xFD001F,
+            _ => 0xFD0021,
+        }
+    }
+
+    fn replace(self) -> u32 {
+        match (self.step(), self.is_float) {
+            (0, _) => 0xFD0017,
+            (1, _) => 0xFD001A,
+            (2, false) => 0xFD001C,
+            (_, false) => 0xFD001E,
+            (2, true) => 0xFD0020,
+            _ => 0xFD0022,
+        }
+    }
+
+    fn held(self) -> ValType {
+        match (self.step(), self.is_float) {
+            (2, true) => ValType::F32,
+            (3, true) => ValType::F64,
+            (3, false) => ValType::I64,
+            _ => ValType::I32,
+        }
+    }
+}
+
+/// The opcode for lanes of 8, 16, 32 or 64 bits, where 0 stands for none.
+fn by_step(lanes: Lanes, codes: [u32; 4]) -> Outcome<u32> {
+    match codes[lanes.step() as usize] {
+        0 => unsupported(format!("this operation on {} lanes", lanes.count)),
+        code => Ok(0xFD0000 | code),
+    }
+}
+
+impl<'q, 'l, 'a> Builder<'q, 'l, 'a> {
+    /// The lanes of a type, if it is a vector. Of a longer one, these are the lanes of each piece.
+    fn lanes_of(&self, ty: Ty) -> Outcome<Option<Lanes>> {
+        let shape = self.shape(ty)?;
+        let layout::Kind::Simd(count) = self.layouts.kind(shape) else {
+            return Ok(None);
+        };
+        let Some(element) = self.layouts.element(shape) else {
+            return Err(String::from("a vector has no lanes"));
+        };
+        let layout::Kind::Scalar(lane) = self.layouts.kind(element) else {
+            return Err(String::from("a lane isn't a scalar"));
+        };
+        let size = self.layouts.layout(shape).size();
+        let is_mask = lane == Ty::Bool && (2..=16).contains(&count);
+        if size != 16 && size != 32 && size != 64 && !is_mask {
+            return unsupported(format!("a vector of {size} bytes"));
+        }
+        let (is_float, is_signed) = match scalar(lane) {
+            Some(Scalar::F32 | Scalar::F64) => (true, false),
+            Some(Scalar::Int(ty)) => (false, ty.signed),
+            _ => return unsupported(format!("a vector of {lane:?}")),
+        };
+        let count = count / (size / 16).max(1);
+        Ok(Some(Lanes { ty: lane, count: count as u32, is_float, is_signed }))
+    }
+
+    /// How many `v128`s hold a value of this type, if it is a vector, and else 0.
+    fn pieces_of(&self, ty: Ty) -> Outcome<u32> {
+        let shape = self.shape(ty)?;
+        Ok(match self.layouts.kind(shape) {
+            layout::Kind::Simd(_) => (self.layouts.layout(shape).size() / 16).max(1) as u32,
+            _ => 0,
+        })
+    }
+
+    /// The piece of a vector that is being worked on.
+    fn piece(&mut self, operand: Operand) -> Outcome<NodeId> {
+        if self.pieces_of(self.type_of(operand)?)? != self.pieces {
+            return unsupported(String::from("vectors of two lengths in one operation"));
+        }
+        match self.value(operand)? {
+            Value::Parts(parts) if parts.len() == self.pieces as usize => Ok(parts[self.piece as usize]),
+            _ => Err(String::from("a vector isn't held as its pieces")),
+        }
+    }
+
+    fn vector_type(&self, ty: Ty) -> Outcome<Lanes> {
+        match self.lanes_of(ty)? {
+            Some(lanes) => Ok(lanes),
+            None => Err(format!("{ty:?} isn't a vector")),
+        }
+    }
+
+    /// The vector, or a scalar in every lane.
+    fn wide_part(&mut self, operand: Operand, lanes: Lanes) -> Outcome<NodeId> {
+        let ty = self.type_of(operand)?;
+        if self.lanes_of(ty)?.is_some() {
+            return self.piece(operand);
+        }
+        let value = self.part(operand)?;
+        if lanes.ty == Ty::Bool {
+            return unsupported(String::from("one `bool` in every lane"));
+        }
+        Ok(self.splat(lanes, value))
+    }
+
+    fn splat(&mut self, lanes: Lanes, value: NodeId) -> NodeId {
+        let node = self.graph.node(value);
+        if node.kind == Kind::Const {
+            let mut bits = [0u64; 2];
+            for lane in 0..lanes.count {
+                put_lane(&mut bits, lanes, lane, node.low);
+            }
+            return self.graph.constant(V128, bits[0], bits[1]);
+        }
+        self.graph.op1(lanes.splat(), V128, value)
+    }
+
+    fn lane(&mut self, lanes: Lanes, vector: NodeId, lane: u32) -> NodeId {
+        let mut from = vector;
+        loop {
+            let node = self.graph.node(from);
+            if node.kind == Kind::Op && node.op == lanes.replace() {
+                if node.low == lane as u64 {
+                    // The lane may have been put there as a number of the other sign.
+                    return match scalar(lanes.ty) {
+                        Some(Scalar::Int(ty)) => self.normal(ty, node.args[1]),
+                        _ => node.args[1],
+                    };
+                }
+                from = node.args[0];
+                continue;
+            }
+            if node.kind == Kind::Op && node.op == lanes.splat() && lanes.step() >= 2 {
+                return node.args[0];
+            }
+            break;
+        }
+        self.graph.op_with(lanes.extract(), lanes.held(), &[from], lane as u64, 0)
+    }
+
+    fn join_lanes(&mut self, lanes: Lanes, parts: &[NodeId]) -> NodeId {
+        if let Some(vector) = self.same_lanes(parts, lanes.count) {
+            return vector;
+        }
+        // Four loads in a row are one.
+        let first = self.graph.node(parts[0]);
+        let size = lanes.width() / 8;
+        let mut is_run = first.kind == Kind::Load && size >= 4;
+        for (index, part) in parts.iter().enumerate() {
+            let node = self.graph.node(*part);
+            if !self.graph.is_fresh_load(*part)
+                || node.op != first.op
+                || node.args[0] != first.args[0]
+                || node.low != first.low + index as u64 * size as u64
+            {
+                is_run = false;
+            }
+        }
+        if is_run {
+            return self.graph.load_at(0xFD0000, lanes.step(), V128, first.args[0], first.low as u32);
+        }
+        let mut bits = [0u64; 2];
+        let mut has_constant = false;
+        for (index, part) in parts.iter().enumerate() {
+            let node = self.graph.node(*part);
+            if node.kind == Kind::Const {
+                put_lane(&mut bits, lanes, index as u32, node.low);
+                has_constant = true;
+            }
+        }
+        let mut vector = if has_constant {
+            self.graph.constant(V128, bits[0], bits[1])
+        } else {
+            self.splat(lanes, parts[0])
+        };
+        for (index, part) in parts.iter().enumerate() {
+            let is_there = if has_constant {
+                self.graph.node(*part).kind == Kind::Const
+            } else {
+                *part == parts[0]
+            };
+            if !is_there {
+                vector =
+                    self.graph.op_with(lanes.replace(), V128, &[vector, *part], index as u64, 0);
+            }
+        }
+        vector
+    }
+
+    /// The vector whose lanes these are, in order.
+    fn same_lanes(&self, parts: &[NodeId], count: u32) -> Option<NodeId> {
+        let first = self.graph.node(parts[0]);
+        // Lanes of under 32 bits lose nothing either, since they are held whole.
+        if first.kind != Kind::Op || !(0xFD0015..=0xFD0021).contains(&first.op) {
+            return None;
+        }
+        let own = match first.op {
+            0xFD0015 | 0xFD0016 => 16,
+            0xFD0018 | 0xFD0019 => 8,
+            0xFD001B | 0xFD001F => 4,
+            0xFD001D | 0xFD0021 => 2,
+            _ => return None,
+        };
+        if own != count || parts.len() < count as usize {
+            return None;
+        }
+        for index in 0..count as usize {
+            let node = self.graph.node(parts[index]);
+            if node.kind != Kind::Op
+                || node.op != first.op
+                || node.args[0] != first.args[0]
+                || node.low != index as u64
+            {
+                return None;
+            }
+        }
+        Some(first.args[0])
+    }
+
+    /// If the first of these values are a whole vector's lanes, that vector, and how many they are.
+    pub(crate) fn whole_vector(&self, parts: &[NodeId], leaves: &[Leaf]) -> Option<(NodeId, usize)> {
+        let count = 16 / leaves[0].part.size();
+        if let Part::Vector(_) = leaves[0].part {
+            return None;
+        }
+        if count < 2 || parts.len() < count as usize {
+            return None;
+        }
+        for index in 0..count {
+            let leaf = leaves[index as usize];
+            if leaf.part != leaves[0].part
+                || leaf.offset != leaves[0].offset + index * leaf.part.size()
+            {
+                return None;
+            }
+        }
+        Some((self.same_lanes(parts, count)?, count as usize))
+    }
+
+    fn mask(&mut self, mask: Mask, count: u32) -> Outcome<NodeId> {
+        match mask {
+            Mask::TrueLanes(it) => {
+                let lanes = Lanes { ty: Ty::Bool, count, is_float: false, is_signed: false };
+                self.wide_part(it, lanes)
+            }
+            Mask::TopBits(it) => {
+                let lanes = self.vector_type(self.type_of(it)?)?;
+                let vector = self.piece(it)?;
+                if self.is_mask(vector, 0) {
+                    return Ok(vector);
+                }
+                let by = self.graph.i32(lanes.width() as i32 - 1);
+                let code = by_step(lanes, [0x6C, 0x8C, 0xAC, 0xCC])?;
+                Ok(self.graph.op2(code, V128, vector, by))
+            }
+            other => unsupported(format!("the mask {other:?}")),
+        }
+    }
+
+    /// Whether every lane is known to be all ones or all zeros.
+    fn is_mask(&self, id: NodeId, depth: u32) -> bool {
+        let node = self.graph.node(id);
+        if node.kind != Kind::Op || depth > 4 {
+            return false;
+        }
+        match node.op {
+            0xFD0023..=0xFD004C | 0xFD00D6..=0xFD00DB => true,
+            0xFD004D => self.is_mask(node.args[0], depth + 1),
+            0xFD004E | 0xFD0050 | 0xFD0051 => {
+                self.is_mask(node.args[0], depth + 1) && self.is_mask(node.args[1], depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// An operation that has a longer vector somewhere. It goes piece by piece.
+    fn long_vector(&mut self, target: Ty, op: &VectorOp<'_>, pieces: u32) -> Outcome<Value> {
+        let mut parts = Vec::new();
+        match op {
+            VectorOp::EachLane(_)
+            | VectorOp::AllOnesIf(_)
+            | VectorOp::Select(_, _, _)
+            | VectorOp::ToBools(_)
+            | VectorOp::Reinterpret(_) => {
+                if self.pieces_of(target)? != pieces {
+                    return unsupported(String::from("vectors of two lengths in one operation"));
+                }
+                for piece in 0..pieces {
+                    (self.piece, self.pieces) = (piece, pieces);
+                    parts.push(self.short_vector(target, op)?);
+                }
+            }
+            VectorOp::FromArray(source) => {
+                let lanes = self.vector_type(target)?;
+                if lanes.ty == Ty::Bool {
+                    return unsupported(String::from("a mask from an array"));
+                }
+                match self.value(*source)? {
+                    Value::Parts(all) => {
+                        for piece in 0..pieces as usize {
+                            let count = lanes.count as usize;
+                            parts.push(self.join_lanes(lanes, &all[piece * count..(piece + 1) * count]));
+                        }
+                    }
+                    Value::At(address) => {
+                        for piece in 0..pieces {
+                            parts.push(self.graph.load(0xFD0000, 0, V128, address, piece * 16));
+                        }
+                    }
+                }
+            }
+            VectorOp::ToArray(source) => {
+                let ty = self.type_of(*source)?;
+                let lanes = self.vector_type(ty)?;
+                let (value, shape) = (self.value(*source)?, self.shape(target)?);
+                let (Value::Parts(all), true) = (&value, lanes.ty != Ty::Bool) else {
+                    return unsupported(String::from("an array from a mask"));
+                };
+                if crate::types::leaves(self.layouts, shape).is_none() {
+                    let room = self.scratch(shape)?;
+                    for (piece, vector) in all.iter().enumerate() {
+                        self.graph.store(0xFD000B, 0, room, piece as u32 * 16, *vector);
+                    }
+                    return Ok(Value::At(room));
+                }
+                for vector in all {
+                    for lane in 0..lanes.count {
+                        parts.push(self.lane(lanes, *vector, lane));
+                    }
+                }
+            }
+            VectorOp::ToBitmask(source) => {
+                let lanes = self.vector_type(self.type_of(*source)?)?;
+                let mut all = self.graph.i64(0);
+                for piece in 0..pieces {
+                    (self.piece, self.pieces) = (piece, pieces);
+                    let bits = self.short_vector(target, op)?;
+                    let by = self.graph.i64((piece * lanes.count) as i64);
+                    let bits = self.graph.op2(0x86, ValType::I64, bits, by);
+                    all = self.graph.op2(0x84, ValType::I64, bits, all);
+                }
+                parts.push(all);
+            }
+            VectorOp::Fold(op, start, source) => {
+                let lanes = self.vector_type(self.type_of(*source)?)?;
+                let ty = self.scalar_type(lanes.ty)?;
+                let mut total = self.part(*start)?;
+                for piece in 0..pieces {
+                    (self.piece, self.pieces) = (piece, pieces);
+                    let vector = self.piece(*source)?;
+                    for lane in 0..lanes.count {
+                        let next = self.lane(lanes, vector, lane);
+                        total = self.binary(*op, ty, total, next, lanes.ty)?;
+                    }
+                }
+                parts.push(total);
+            }
+            VectorOp::GetLane(source, index) => {
+                let lanes = self.vector_type(self.type_of(*source)?)?;
+                let index = self.part(*index)?;
+                let (Some(lane), true) = (self.graph.known(index), lanes.ty != Ty::Bool) else {
+                    return unsupported(String::from("reading any lane of a long vector"));
+                };
+                if lane >= (lanes.count * pieces) as u64 {
+                    return Err(String::from("there is no such lane"));
+                }
+                (self.piece, self.pieces) = (lane as u32 / lanes.count, pieces);
+                let vector = self.piece(*source)?;
+                parts.push(self.lane(lanes, vector, lane as u32 % lanes.count));
+            }
+            other => return unsupported(format!("{other:?} of {} bytes", pieces * 16)),
+        }
+        Ok(Value::Parts(parts))
+    }
+
+    /// How many `v128`s the longest vector here has.
+    fn longest(&self, target: Ty, op: &VectorOp<'_>) -> Outcome<u32> {
+        let mut most = self.pieces_of(target)?;
+        let mut operands: Vec<Operand> = Vec::new();
+        match op {
+            VectorOp::Fold(_, _, a)
+            | VectorOp::GetLane(a, _)
+            | VectorOp::SetLane(a, _, _)
+            | VectorOp::ToBitmask(a)
+            | VectorOp::ToArray(a)
+            | VectorOp::Reinterpret(a) => operands.push(*a),
+            VectorOp::Shuffle(a, b, _) | VectorOp::Swizzle(_, a, b) => {
+                operands.push(*a);
+                operands.push(*b);
+            }
+            _ => {}
+        }
+        for operand in operands {
+            most = most.max(self.pieces_of(self.type_of(operand)?)?);
+        }
+        Ok(most)
+    }
+
+    pub(crate) fn vector(&mut self, target: Ty, op: &VectorOp<'_>) -> Outcome<Value> {
+        let most = self.longest(target, op)?;
+        if most > 1 {
+            return self.long_vector(target, op, most);
+        }
+        (self.piece, self.pieces) = (0, 1);
+        if let VectorOp::ToArray(source) = op {
+            let lanes = self.vector_type(self.type_of(*source)?)?;
+            if lanes.ty == Ty::Bool {
+                return unsupported(String::from("an array from a mask"));
+            }
+            let vector = self.piece(*source)?;
+            let mut parts = Vec::new();
+            for lane in 0..lanes.count {
+                parts.push(self.lane(lanes, vector, lane));
+            }
+            return Ok(Value::Parts(parts));
+        }
+        Ok(Value::Parts(vec![self.short_vector(target, op)?]))
+    }
+
+    /// One `v128` or scalar of an operation's result.
+    fn short_vector(&mut self, target: Ty, op: &VectorOp<'_>) -> Outcome<NodeId> {
+        let one = match op {
+            VectorOp::EachLane(value) => {
+                let lanes = self.vector_type(target)?;
+                self.each_lane(lanes, value)?
+            }
+            VectorOp::AllOnesIf(value) => {
+                let lanes = self.vector_type(target)?;
+                self.each_lane(Lanes { ty: Ty::Bool, ..lanes }, value)?
+            }
+            VectorOp::LaneIndices => {
+                let lanes = self.vector_type(target)?;
+                let mut bits = [0u64; 2];
+                for lane in 0..lanes.count {
+                    put_lane(&mut bits, lanes, lane, lane as u64);
+                }
+                self.graph.constant(V128, bits[0], bits[1])
+            }
+            VectorOp::Select(mask, a, b) => {
+                let lanes = self.vector_type(target)?;
+                let mask = self.mask(*mask, lanes.count)?;
+                let (a, b) = (self.wide_part(*a, lanes)?, self.wide_part(*b, lanes)?);
+                self.graph.op3(0xFD0052, V128, a, b, mask)
+            }
+            VectorOp::Fold(op, start, source) => {
+                let lanes = self.vector_type(self.type_of(*source)?)?;
+                let ty = self.scalar_type(lanes.ty)?;
+                let vector = self.piece(*source)?;
+                let start = self.part(*start)?;
+                let node = self.graph.node(start);
+                // Adding to -0, or multiplying 1, changes no number.
+                let is_nothing = node.kind == Kind::Const
+                    && match (op, ty) {
+                        (BinaryOp::Add(_), Scalar::F32) => node.low == 0x8000_0000,
+                        (BinaryOp::Add(_), Scalar::F64) => node.low == 0x8000_0000_0000_0000,
+                        (BinaryOp::Mul(_), Scalar::F32) => node.low == 0x3F80_0000,
+                        (BinaryOp::Mul(_), Scalar::F64) => node.low == 0x3FF0_0000_0000_0000,
+                        _ => false,
+                    };
+                let mut total = start;
+                for lane in 0..lanes.count {
+                    let next = self.lane(lanes, vector, lane);
+                    total = if lane == 0 && is_nothing {
+                        next
+                    } else {
+                        self.binary(*op, ty, total, next, lanes.ty)?
+                    };
+                }
+                total
+            }
+            VectorOp::GetLane(source, index) => {
+                let ty = self.type_of(*source)?;
+                let lanes = self.vector_type(ty)?;
+                let vector = self.piece(*source)?;
+                let index = self.part(*index)?;
+                if lanes.ty == Ty::Bool {
+                    return unsupported(String::from("reading a lane of a mask"));
+                }
+                match self.graph.known(index) {
+                    Some(lane) if lane < lanes.count as u64 => self.lane(lanes, vector, lane as u32),
+                    Some(_) => return Err(String::from("there is no such lane")),
+                    None => {
+                        let (address, part) = self.spilled(ty, vector, index, lanes)?;
+                        self.graph.load(part.load(), part.align(), part.val_type(), address, 0)
+                    }
+                }
+            }
+            VectorOp::SetLane(source, index, new) => {
+                let ty = self.type_of(*source)?;
+                let lanes = self.vector_type(ty)?;
+                let vector = self.piece(*source)?;
+                let (index, new) = (self.part(*index)?, self.part(*new)?);
+                if lanes.ty == Ty::Bool {
+                    return unsupported(String::from("setting a lane of a mask"));
+                }
+                match self.graph.known(index) {
+                    Some(lane) if lane < lanes.count as u64 => {
+                        self.graph.op_with(lanes.replace(), V128, &[vector, new], lane, 0)
+                    }
+                    Some(_) => return Err(String::from("there is no such lane")),
+                    None => {
+                        let shape = self.shape(ty)?;
+                        let room = self.scratch(shape)?;
+                        self.graph.store(0xFD000B, 4, room, 0, vector);
+                        let (address, part) = self.lane_address(room, index, lanes)?;
+                        self.graph.store(part.store(), part.align(), address, 0, new);
+                        self.graph.load(0xFD0000, 4, V128, room, 0)
+                    }
+                }
+            }
+            VectorOp::Shuffle(a, b, indices) => {
+                let lanes = self.vector_type(target)?;
+                let from = self.vector_type(self.type_of(*a)?)?;
+                if from.count != lanes.count {
+                    return unsupported(String::from("a shuffle to another number of lanes"));
+                }
+                let (a, b) = (self.piece(*a)?, self.piece(*b)?);
+                let size = lanes.width() / 8;
+                let mut bytes = [0u64; 2];
+                let mut at = 0;
+                for index in indices.clone() {
+                    for byte in 0..size {
+                        bytes[at / 8] |= ((index * size + byte) as u64) << (8 * (at % 8));
+                        at += 1;
+                    }
+                }
+                if at != 16 {
+                    return Err(String::from("a shuffle has the wrong number of lanes"));
+                }
+                self.graph.op_with(0xFD000D, V128, &[a, b], bytes[0], bytes[1])
+            }
+            VectorOp::Swizzle(block, table, indices) => {
+                let lanes = self.vector_type(target)?;
+                if lanes.count != 16 || block.is_some_and(|it| it != 16) {
+                    return unsupported(String::from("this swizzle"));
+                }
+                let (table, indices) = (self.piece(*table)?, self.piece(*indices)?);
+                self.graph.op2(0xFD000E, V128, table, indices)
+            }
+            VectorOp::ToBools(mask) => {
+                let lanes = self.vector_type(target)?;
+                self.mask(*mask, lanes.count)?
+            }
+            VectorOp::ToBitmask(mask) => {
+                let lanes = self.vector_type(self.type_of(*mask)?)?;
+                let vector = self.piece(*mask)?;
+                let code = by_step(lanes, [0x64, 0x84, 0xA4, 0xC4])?;
+                let bits = self.graph.op1(code, ValType::I32, vector);
+                self.graph.op1(0xAD, ValType::I64, bits)
+            }
+            VectorOp::FromArray(source) => {
+                let lanes = self.vector_type(target)?;
+                match self.value(*source)? {
+                    Value::Parts(parts) if lanes.ty != Ty::Bool => self.join_lanes(lanes, &parts),
+                    _ => return unsupported(String::from("a vector from this array")),
+                }
+            }
+            VectorOp::Reinterpret(source) => {
+                let lanes = self.vector_type(target)?;
+                let from = self.vector_type(self.type_of(*source)?)?;
+                if lanes.ty == Ty::Bool || from.ty == Ty::Bool {
+                    return unsupported(String::from("a mask as another type"));
+                }
+                self.piece(*source)?
+            }
+            other => return unsupported(format!("{other:?}")),
+        };
+        Ok(one)
+    }
+
+    fn spilled(
+        &mut self,
+        ty: Ty,
+        vector: NodeId,
+        index: NodeId,
+        lanes: Lanes,
+    ) -> Outcome<(crate::graph::Address, Part)> {
+        let shape = self.shape(ty)?;
+        let room = self.scratch(shape)?;
+        self.graph.store(0xFD000B, 4, room, 0, vector);
+        self.lane_address(room, index, lanes)
+    }
+
+    fn lane_address(
+        &mut self,
+        room: crate::graph::Address,
+        index: NodeId,
+        lanes: Lanes,
+    ) -> Outcome<(crate::graph::Address, Part)> {
+        let Some(part) = crate::types::part_of(lanes.ty) else {
+            return unsupported(format!("a lane of {:?}", lanes.ty));
+        };
+        let index = self.graph.op1(0xA7, ValType::I32, index);
+        let step = self.graph.i32(lanes.step() as i32);
+        let bytes = self.graph.op2(0x74, ValType::I32, index, step);
+        let base = self.graph.op2(0x6A, ValType::I32, room.base, bytes);
+        Ok((crate::graph::Address { base, constant: room.constant }, part))
+    }
+
+    fn each_lane(&mut self, target: Lanes, value: &Rvalue<'_>) -> Outcome<NodeId> {
+        match value {
+            Rvalue::Operand(a) => self.wide_part(*a, target),
+            Rvalue::Unary(op, ty, a) => {
+                let lanes = self.lanes_with(*ty, target.count)?;
+                let a = self.wide_part(*a, lanes)?;
+                self.lane_unary(*op, lanes, a)
+            }
+            Rvalue::Binary(op, ty, a, b) => {
+                let lanes = self.lanes_with(*ty, target.count)?;
+                let a = self.wide_part(*a, lanes)?;
+                if let BinaryOp::Shl(_) | BinaryOp::Shr(_) = op {
+                    return self.lane_shift(*op, lanes, a, *b);
+                }
+                let b = self.wide_part(*b, lanes)?;
+                self.lane_binary(*op, lanes, a, b)
+            }
+            Rvalue::BitCast(from, to, a) | Rvalue::RoundingCast(_, from, to, a)
+                if is_same_bits(value, *from, *to) =>
+            {
+                let lanes = self.lanes_with(*from, target.count)?;
+                self.wide_part(*a, lanes)
+            }
+            Rvalue::ChooseBits(_, a) => self.wide_part(*a, target),
+            Rvalue::Cast(from, to, a) | Rvalue::TruncatingCast(from, to, a)
+                if scalar(*from).is_some()
+                    && self.lanes_with(*from, target.count)?.width()
+                        == self.lanes_with(*to, target.count)?.width()
+                    && !self.lanes_with(*from, target.count)?.is_float =>
+            {
+                let lanes = self.lanes_with(*from, target.count)?;
+                self.wide_part(*a, lanes)
+            }
+            Rvalue::RoundingCast(_, from, Ty::Float(_) | Ty::MaybeNan(_), a) => {
+                let lanes = self.lanes_with(*from, target.count)?;
+                if lanes.is_float || target.step() != 2 || lanes.step() != 2 {
+                    return unsupported(String::from("this cast of lanes"));
+                }
+                let a = self.wide_part(*a, lanes)?;
+                Ok(self.graph.op1(if lanes.is_signed { 0xFD00FA } else { 0xFD00FB }, V128, a))
+            }
+            Rvalue::SaturatingCast(from, _, a) => {
+                let lanes = self.lanes_with(*from, target.count)?;
+                if !lanes.is_float || target.step() != 2 || lanes.step() != 2 {
+                    return unsupported(String::from("this cast of lanes"));
+                }
+                let a = self.wide_part(*a, lanes)?;
+                Ok(self.graph.op1(if target.is_signed { 0xFD00F8 } else { 0xFD00F9 }, V128, a))
+            }
+            other => unsupported(format!("{other:?} in each lane")),
+        }
+    }
+
+    /// Lanes of this type, in a vector of this many.
+    fn lanes_with(&self, ty: Ty, count: u32) -> Outcome<Lanes> {
+        let (is_float, is_signed, width) = match self.scalar_type(ty)? {
+            Scalar::F32 => (true, false, 32),
+            Scalar::F64 => (true, false, 64),
+            Scalar::Int(it) => (false, it.signed, it.width),
+            Scalar::Unit => return unsupported(String::from("lanes of ()")),
+        };
+        if ty != Ty::Bool && width * count != 128 {
+            return unsupported(format!("{count} lanes of {width} bits"));
+        }
+        Ok(Lanes { ty, count, is_float, is_signed })
+    }
+
+    fn lane_unary(&mut self, op: UnaryOp, lanes: Lanes, a: NodeId) -> Outcome<NodeId> {
+        let code = if lanes.is_float {
+            let (single, double) = match op {
+                UnaryOp::Abs(_) => (0xE0, 0xEC),
+                UnaryOp::Neg => (0xE1, 0xED),
+                UnaryOp::Sqrt(_) => (0xE3, 0xEF),
+                UnaryOp::ToWhole(_, Rounding::TowardPositive) => (0x67, 0x74),
+                UnaryOp::ToWhole(_, Rounding::TowardNegative) => (0x68, 0x75),
+                UnaryOp::ToWhole(_, Rounding::TowardZero) => (0x69, 0x7A),
+                UnaryOp::ToWhole(_, Rounding::TiesEven) => (0x6A, 0x94),
+                UnaryOp::IsNan => {
+                    let code = by_step(lanes, [0, 0, 0x42, 0x48])?;
+                    return Ok(self.graph.op2(code, V128, a, a));
+                }
+                UnaryOp::ToWhole(_, Rounding::TiesAway) => return self.round_lanes(lanes, a),
+                _ => return unsupported(format!("{op:?} of float lanes")),
+            };
+            by_step(lanes, [0, 0, single, double])?
+        } else {
+            match op {
+                UnaryOp::Not => 0xFD004D,
+                UnaryOp::Neg => by_step(lanes, [0x61, 0x81, 0xA1, 0xC1])?,
+                UnaryOp::Abs(Mode::Wrapping | Mode::Strict) => by_step(lanes, [0x60, 0x80, 0xA0, 0xC0])?,
+                UnaryOp::CountOnes => by_step(lanes, [0x62, 0, 0, 0])?,
+                _ => return unsupported(format!("{op:?} of integer lanes")),
+            }
+        };
+        Ok(self.graph.op1(code, V128, a))
+    }
+
+    /// As `round`, in each lane.
+    fn round_lanes(&mut self, lanes: Lanes, a: NodeId) -> Outcome<NodeId> {
+        let is_double = lanes.step() == 3;
+        let (one, half, sign) = if is_double {
+            (0x3FF0_0000_0000_0000, 0x3FE0_0000_0000_0000, 1 << 63)
+        } else {
+            (0x3F80_0000, 0x3F00_0000, 1 << 31)
+        };
+        let mut every = [0; 3];
+        for (index, bits) in [one, half, sign].iter().enumerate() {
+            let mut all = [0u64; 2];
+            for lane in 0..lanes.count {
+                put_lane(&mut all, lanes, lane, *bits);
+            }
+            every[index] = self.graph.constant(V128, all[0], all[1]);
+        }
+        let cut = self.lane_unary(UnaryOp::ToWhole(Mode::Strict, Rounding::TowardZero), lanes, a)?;
+        let rest = self.lane_binary(BinaryOp::Sub(Mode::Strict), lanes, a, cut)?;
+        let rest = self.lane_unary(UnaryOp::Abs(Mode::Strict), lanes, rest)?;
+        let is_far = self.lane_binary(BinaryOp::Ge, lanes, rest, every[1])?;
+        let step = self.graph.op2(0xFD004E, V128, is_far, every[0]);
+        let sign = self.graph.op2(0xFD004E, V128, a, every[2]);
+        let step = self.graph.op2(0xFD0050, V128, step, sign);
+        self.lane_binary(BinaryOp::Add(Mode::Strict), lanes, cut, step)
+    }
+
+    /// The low half of each product of bytes.
+    fn multiply_bytes(&mut self, a: NodeId, b: NodeId) -> NodeId {
+        let low = self.graph.op2(0xFD009E, V128, a, b);
+        let high = self.graph.op2(0xFD009F, V128, a, b);
+        self.graph.op_with(0xFD000D, V128, &[low, high], 0x0E0C_0A08_0604_0200, 0x1E1C_1A18_1614_1210)
+    }
+
+    /// Lanes of 64 bits, which wasm compares only as signed numbers, and has no `min` of.
+    fn wide_lanes(&mut self, op: BinaryOp, lanes: Lanes, a: NodeId, b: NodeId) -> Option<NodeId> {
+        let code = match op {
+            BinaryOp::Lt | BinaryOp::Min(_) => 0xFD00D8,
+            BinaryOp::Gt | BinaryOp::Max(_) => 0xFD00D9,
+            BinaryOp::Le => 0xFD00DA,
+            BinaryOp::Ge => 0xFD00DB,
+            _ => return None,
+        };
+        let (mut x, mut y) = (a, b);
+        if !lanes.is_signed {
+            let top = self.graph.constant(V128, 1 << 63, 1 << 63);
+            x = self.graph.op2(0xFD0051, V128, a, top);
+            y = self.graph.op2(0xFD0051, V128, b, top);
+        }
+        let mask = self.graph.op2(code, V128, x, y);
+        Some(match op {
+            BinaryOp::Min(_) | BinaryOp::Max(_) => self.graph.op3(0xFD0052, V128, a, b, mask),
+            _ => mask,
+        })
+    }
+
+    fn lane_shift(&mut self, op: BinaryOp, lanes: Lanes, a: NodeId, count: Operand) -> Outcome<NodeId> {
+        let ty = self.type_of(count)?;
+        let count = if self.lanes_of(ty)?.is_some() { self.piece(count)? } else { self.part(count)? };
+        // Wasm shifts every lane by one count.
+        let node = self.graph.node(count);
+        let by = if self.lanes_of(ty)?.is_none() {
+            if self.graph.ty(count) == ValType::I64 {
+                self.graph.op1(0xA7, ValType::I32, count)
+            } else {
+                count
+            }
+        } else if node.kind == Kind::Op && node.op == lanes.splat() {
+            if lanes.step() == 3 { self.graph.op1(0xA7, ValType::I32, node.args[0]) } else { node.args[0] }
+        } else if node.kind == Kind::Const && is_repeated(lanes, [node.low, node.high]) {
+            let bits = if lanes.step() == 3 { node.low } else { node.low & ((1 << lanes.width()) - 1) };
+            self.graph.i32(bits as i32)
+        } else {
+            return unsupported(String::from("a shift of lanes by different counts"));
+        };
+        let code = match op {
+            BinaryOp::Shl(Mode::Strict | Mode::Wrapping) => [0x6B, 0x8B, 0xAB, 0xCB],
+            BinaryOp::Shr(Mode::Strict | Mode::Wrapping) if lanes.is_signed => [0x6C, 0x8C, 0xAC, 0xCC],
+            BinaryOp::Shr(Mode::Strict | Mode::Wrapping) => [0x6D, 0x8D, 0xAD, 0xCD],
+            _ => return unsupported(format!("{op:?} of lanes")),
+        };
+        let code = by_step(lanes, code)?;
+        Ok(self.graph.op2(code, V128, a, by))
+    }
+
+    fn lane_binary(&mut self, op: BinaryOp, lanes: Lanes, a: NodeId, b: NodeId) -> Outcome<NodeId> {
+        if lanes.is_float {
+            let codes = match op {
+                BinaryOp::Add(_) => [0xE4, 0xF0],
+                BinaryOp::Sub(_) => [0xE5, 0xF1],
+                BinaryOp::Mul(_) => [0xE6, 0xF2],
+                BinaryOp::Div(_) => [0xE7, 0xF3],
+                BinaryOp::Minimum(_) => [0xE8, 0xF4],
+                BinaryOp::Maximum(_) => [0xE9, 0xF5],
+                BinaryOp::Eq => [0x41, 0x47],
+                BinaryOp::Ne => [0x42, 0x48],
+                BinaryOp::Lt => [0x43, 0x49],
+                BinaryOp::Gt => [0x44, 0x4A],
+                BinaryOp::Le => [0x45, 0x4B],
+                BinaryOp::Ge => [0x46, 0x4C],
+                BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                    // As for one float: the first, if it wins or if the other is a NaN.
+                    let test = if let BinaryOp::Min(_) = op { [0x45, 0x4B] } else { [0x46, 0x4C] };
+                    let test = by_step(lanes, [0, 0, test[0], test[1]])?;
+                    let is_nan = by_step(lanes, [0, 0, 0x42, 0x48])?;
+                    let wins = self.graph.op2(test, V128, a, b);
+                    let is_alone = self.graph.op2(is_nan, V128, b, b);
+                    let mask = self.graph.op2(0xFD0050, V128, wins, is_alone);
+                    return Ok(self.graph.op3(0xFD0052, V128, a, b, mask));
+                }
+                _ => return unsupported(format!("{op:?} of float lanes")),
+            };
+            let code = by_step(lanes, [0, 0, codes[0], codes[1]])?;
+            return Ok(self.graph.op2(code, V128, a, b));
+        }
+        let signed = lanes.is_signed;
+        if lanes.step() == 3
+            && let Some(node) = self.wide_lanes(op, lanes, a, b)
+        {
+            return Ok(node);
+        }
+        if lanes.step() == 0 && matches!(op, BinaryOp::Mul(Mode::Strict | Mode::Wrapping)) {
+            return Ok(self.multiply_bytes(a, b));
+        }
+        let codes = match op {
+            BinaryOp::BitAnd => [0x4E; 4],
+            BinaryOp::BitOr => [0x50; 4],
+            BinaryOp::BitXor => [0x51; 4],
+            BinaryOp::Ne if lanes.ty == Ty::Bool => [0x51; 4],
+            BinaryOp::Add(Mode::Strict | Mode::Wrapping) => [0x6E, 0x8E, 0xAE, 0xCE],
+            BinaryOp::Sub(Mode::Strict | Mode::Wrapping) => [0x71, 0x91, 0xB1, 0xD1],
+            BinaryOp::Mul(Mode::Strict | Mode::Wrapping) => [0, 0x95, 0xB5, 0xD5],
+            BinaryOp::Add(Mode::Saturating) if signed => [0x6F, 0x8F, 0, 0],
+            BinaryOp::Add(Mode::Saturating) => [0x70, 0x90, 0, 0],
+            BinaryOp::Sub(Mode::Saturating) if signed => [0x72, 0x92, 0, 0],
+            BinaryOp::Sub(Mode::Saturating) => [0x73, 0x93, 0, 0],
+            BinaryOp::Min(_) if signed => [0x76, 0x96, 0xB6, 0],
+            BinaryOp::Min(_) => [0x77, 0x97, 0xB7, 0],
+            BinaryOp::Max(_) if signed => [0x78, 0x98, 0xB8, 0],
+            BinaryOp::Max(_) => [0x79, 0x99, 0xB9, 0],
+            BinaryOp::Eq => [0x23, 0x2D, 0x37, 0xD6],
+            BinaryOp::Ne => [0x24, 0x2E, 0x38, 0xD7],
+            BinaryOp::Lt if signed => [0x25, 0x2F, 0x39, 0xD8],
+            BinaryOp::Lt => [0x26, 0x30, 0x3A, 0],
+            BinaryOp::Gt if signed => [0x27, 0x31, 0x3B, 0xD9],
+            BinaryOp::Gt => [0x28, 0x32, 0x3C, 0],
+            BinaryOp::Le if signed => [0x29, 0x33, 0x3D, 0xDA],
+            BinaryOp::Le => [0x2A, 0x34, 0x3E, 0],
+            BinaryOp::Ge if signed => [0x2B, 0x35, 0x3F, 0xDB],
+            BinaryOp::Ge => [0x2C, 0x36, 0x40, 0],
+            _ => return unsupported(format!("{op:?} of integer lanes")),
+        };
+        let code = by_step(lanes, codes)?;
+        Ok(self.graph.op2(code, V128, a, b))
+    }
+}
+
+/// Whether a cast changes only the type.
+fn is_same_bits(value: &Rvalue<'_>, from: Ty, to: Ty) -> bool {
+    if let Rvalue::BitCast(_, _, _) = value {
+        return true;
+    }
+    match (scalar(from), scalar(to)) {
+        (Some(Scalar::F32), Some(Scalar::F32)) | (Some(Scalar::F64), Some(Scalar::F64)) => true,
+        _ => false,
+    }
+}
+
+fn put_lane(bits: &mut [u64; 2], lanes: Lanes, lane: u32, value: u64) {
+    let width = lanes.width();
+    let at = lane * width;
+    let value = if width == 64 { value } else { value & ((1 << width) - 1) };
+    bits[(at / 64) as usize] |= value << (at % 64);
+}
+
+fn is_repeated(lanes: Lanes, bits: [u64; 2]) -> bool {
+    let width = lanes.width();
+    let first = if width == 64 { bits[0] } else { bits[0] & ((1 << width) - 1) };
+    let mut all = [0u64; 2];
+    for lane in 0..lanes.count {
+        put_lane(&mut all, lanes, lane, first);
+    }
+    all == bits
+}

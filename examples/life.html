@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Game of Life</title>
+<style>
+  body { margin: 0; background: #000; color: #9c9; font: 16px system-ui; text-align: center }
+  canvas { width: min(100vw, 88vh); image-rendering: pixelated; touch-action: none }
+</style>
+<canvas width="200" height="200"></canvas>
+<p>Draw with a finger or the mouse.</p>
+<script type="module">
+  const { exports } = await program();
+  const canvas = document.querySelector("canvas"), { width, height } = canvas, context = canvas.getContext("2d");
+  const world = exports.new_world(width, height, Date.now());
+
+  canvas.onpointermove = (event) => {
+    const box = canvas.getBoundingClientRect();
+    const x = Math.floor((event.clientX - box.left) / box.width * width), y = Math.floor((event.clientY - box.top) / box.height * height);
+    if (x >= 0 && y >= 0) exports.touch(world, x, y);
+  };
+
+  function frame() {
+    exports.step(world);
+    // The memory may have grown since the last picture, so look at it anew.
+    const at = exports.paint(world), pixels = new Uint8ClampedArray(exports.memory.buffer, at, width * height * 4);
+    context.putImageData(new ImageData(pixels, width, height), 0, 0);
+    requestAnimationFrame(frame);
+  }
+  frame();
+</script>

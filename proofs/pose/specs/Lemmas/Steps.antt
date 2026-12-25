@@ -1,0 +1,429 @@
+-- One instruction at a time: where the checker's walk goes on, the run goes on, and what is known stays true.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.pose.specs.Check use
+    Exit, Known, Next, Shape, add_lit, ended, jumped, loaded, num, loaded_four, push, returned, stored, stored_four, walk
+from Rattle.pose.specs.Lemmas.Moves use fork-sound, found, loaded-sound, loaded_four-sound, stored-sound, stored_four-sound
+from Rattle.pose.specs.Lemmas.Numbers use by_test, count-add_lit
+from Rattle.pose.specs.Lemmas.Places use Setup
+from Rattle.pose.specs.Lemmas.Related use Ending, Related, result
+from Rattle.pose.specs.Lemmas.Shapes use get-All, set-All
+from Rattle.pose.specs.Lemmas.Values use shape_one-sound, shape_two-sound
+from Rattle.pose.specs.Plan use Arrays, Env, Job, count, lit
+from Rattle.pose.specs.Same use Call
+from Rattle.pose.specs.Wasm use
+    Binary, Code, Function, State, Unary, binary, br, br_if, const, end, global_get, global_set, load, local_get,
+    local_set, local_tee, put, put_words, return, run, store, unary, v128_load, v128_store, word, words
+from native.Bool use eqb, leb
+from native.List use get_or, set
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (job : Job) (it : Call) (setup : Setup job it) (fs : List Function) where
+  -- What there is to prove about each piece of code, for a walk of n steps.
+  abbrev pub Sound : ℕ → Code → Type 0
+  Sound n code =
+      (env : Env) (final : Arrays) (s : Known) (next : Next) (st : State)
+      → walk job fs n code s next ≡ true
+      → Related job it env final s st
+      → Ending job it fs env final code st next
+
+  -- An instruction that ends the code.
+  pub stops : {env : Env} {final : Arrays} {code : Code} {st st' : State} {next : Next} (e : Exit) (s : Known)
+      → ((k : ℕ) → run fs it.size (suc k) code st ≡ result e st')
+      → Related job it env final s st'
+      → next e s ≡ true
+      → Ending job it fs env final code st next
+  stops {env} {final} {code} {st} {st'} {next} e s runs related fine = record {
+    exit = e;
+    known = s;
+    state = st';
+    steps = 1;
+    ends = ends;
+    related = related;
+    fine = fine;
+  }
+    where
+      ends : (k : ℕ) → 1 ≤ k → run fs it.size k code st ≡ result e st'
+      ends zero h = absurd (omega h)
+      ends (suc k) h = runs k
+
+  -- An instruction that goes on.
+  pub goes : {env : Env} {final : Arrays} {code rest : Code} {st st' : State} {next : Next}
+      → ((k : ℕ) → run fs it.size (suc k) code st ≡ run fs it.size k rest st')
+      → Ending job it fs env final rest st' next
+      → Ending job it fs env final code st next
+  goes {env} {final} {code} {rest} {st} {st'} {next} runs e = record {
+    exit = e.exit;
+    known = e.known;
+    state = e.state;
+    steps = suc e.steps;
+    ends = ends;
+    related = e.related;
+    fine = e.fine;
+  }
+    where
+      ends : (k : ℕ) → suc e.steps ≤ k → run fs it.size k code st ≡ result e.exit e.state
+      ends zero h = absurd (omega h)
+      ends (suc k) h = runs k ∙ e.ends k (omega h)
+
+  pub end-sound : (n : ℕ) → Sound (suc n) end
+  unfolding walk run
+  end-sound n env final s next st h r = stops ended s (λ k. refl) r h
+
+  pub return-sound : (n : ℕ) (rest : Code) → Sound (suc n) (return rest)
+  unfolding walk run
+  return-sound n rest env final s next st h r = stops returned s (λ k. refl) r h
+
+  pub br-sound : (n l : ℕ) (rest : Code) → Sound (suc n) (br l rest)
+  unfolding walk run
+  br-sound n l rest env final s next st h r = stops (jumped l) s (λ k. refl) r h
+
+  pub const-sound : (n v : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (const v rest)
+  unfolding walk run
+  const-sound n v rest ih env final s next st h r =
+      goes (λ k. refl)
+        (ih env final _ next _ h
+          (record {
+            start = r.start;
+            now = r.now;
+            stack = (refl, r.stack);
+            locals = r.locals;
+            globals = r.globals;
+            world = r.world;
+          }))
+
+  pub local_get-sound : (n x : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (local_get x rest)
+  unfolding walk run
+  local_get-sound n x rest ih env final s next st h r =
+      goes (λ k. refl)
+        (ih env final _ next _ h
+          (record {
+            start = r.start;
+            now = r.now;
+            stack = (get-All env r.start s.locals st.locals x r.locals, r.stack);
+            locals = r.locals;
+            globals = r.globals;
+            world = r.world;
+          }))
+
+  pub local_set-sound : (n x : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (local_set x rest)
+  unfolding walk run
+  local_set-sound n x rest ih env final (record { stack = v ∷ deep; .. }) next (record { stack = w ∷ l; .. }) h r =
+      goes (λ k. refl)
+        (ih env final _ next _ h
+          (record {
+            start = r.start;
+            now = r.now;
+            stack = r.stack.1;
+            locals = set-All env r.start _ _ x v w r.stack.0 r.locals;
+            globals = r.globals;
+            world = r.world;
+          }))
+  local_set-sound n x rest ih env final (record { stack = []; .. }) next st h r = absurd (grind_qf h)
+  local_set-sound n x rest ih env final (record { stack = _ ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack
+
+  pub local_tee-sound : (n x : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (local_tee x rest)
+  unfolding walk run
+  local_tee-sound n x rest ih env final (record { stack = v ∷ deep; .. }) next (record { stack = w ∷ l; .. }) h r =
+      goes (λ k. refl)
+        (ih env final _ next _ h
+          (record {
+            start = r.start;
+            now = r.now;
+            stack = r.stack;
+            locals = set-All env r.start _ _ x v w r.stack.0 r.locals;
+            globals = r.globals;
+            world = r.world;
+          }))
+  local_tee-sound n x rest ih env final (record { stack = []; .. }) next st h r = absurd (grind_qf h)
+  local_tee-sound n x rest ih env final (record { stack = _ ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack
+
+  pub global_get-sound : (n x : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (global_get x rest)
+  unfolding walk run
+  global_get-sound n x rest ih env final s next st h r =
+      goes (λ k. refl)
+        (ih env final _ next _ h
+          (record {
+            start = r.start;
+            now = r.now;
+            stack = (ap (λ (l : List ℕ). get_or l x 0) r.globals, r.stack);
+            locals = r.locals;
+            globals = r.globals;
+            world = r.world;
+          }))
+
+  pub global_set-sound : (n x : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (global_set x rest)
+  unfolding walk run
+  global_set-sound n x rest ih env final (record { stack = num (lit g) ∷ deep; .. }) next (record { stack = w ∷ l; .. })
+      h r =
+      goes (λ k. refl)
+        (ih env final _ next _ h
+          (record {
+            start = r.start;
+            now = r.now;
+            stack = r.stack.1;
+            locals = r.locals;
+            globals = λ i. set (r.globals i) x (r.stack.0 i);
+            world = r.world;
+          }))
+  global_set-sound n x rest ih env final (record { stack = num (lit _) ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack
+  global_set-sound n x rest ih env final _ next st h r = absurd (grind_qf h)
+
+  pub unary-sound : (n : ℕ) (op : Unary) (rest : Code) → Sound n rest → Sound (suc n) (unary op rest)
+  unfolding walk run
+  unary-sound n op rest ih env final (record { stack = v ∷ deep; .. }) next (record { stack = w ∷ l; .. }) h r =
+      goes (λ k. refl)
+        (ih env final _ next _ h
+          (record {
+            start = r.start;
+            now = r.now;
+            stack = (
+              shape_one-sound job it setup env r.start _ r.world.near r.world.learned r.world.long op v _ w r.stack.0,
+              r.stack.1);
+            locals = r.locals;
+            globals = r.globals;
+            world = r.world;
+          }))
+  unary-sound n op rest ih env final (record { stack = []; .. }) next st h r = absurd (grind_qf h)
+  unary-sound n op rest ih env final (record { stack = _ ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack
+
+  pub binary-sound : (n : ℕ) (op : Binary) (rest : Code) → Sound n rest → Sound (suc n) (binary op rest)
+  unfolding walk run
+  binary-sound n op rest ih env final (record { stack = b ∷ a ∷ deep; .. }) next (record { stack = w ∷ v ∷ l; .. })
+      h r =
+      goes (λ k. refl)
+        (ih env final _ next _ h
+          (record {
+            start = r.start;
+            now = r.now;
+            stack = (
+              shape_two-sound job it setup env r.start _ r.world.near r.world.learned r.world.long op a b _ v w
+                r.stack.1.0 r.stack.0,
+              r.stack.1.1);
+            locals = r.locals;
+            globals = r.globals;
+            world = r.world;
+          }))
+  binary-sound n op rest ih env final (record { stack = []; .. }) next st h r = absurd (grind_qf h)
+  binary-sound n op rest ih env final (record { stack = _ ∷ []; .. }) next st h r = absurd (grind_qf h)
+  binary-sound n op rest ih env final (record { stack = _ ∷ _ ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack
+  binary-sound n op rest ih env final (record { stack = _ ∷ _ ∷ _; .. }) next (record { stack = _ ∷ []; .. }) h r =
+      absurd r.stack.1
+
+  pub load-sound : (n offset : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (load offset rest)
+  unfolding walk run
+  load-sound n offset rest ih env final (record {
+        stack = num m ∷ deep; locals = sl; globals = sg; facts = sf; lengths = sn; plan = sp; dirty = sd
+      }) next
+      (record { stack = w ∷ l; locals = tl; globals = tg; memory = tm; choices = tc }) h r =
+      let s : Known = record {
+          stack = num m ∷ deep;
+          locals = sl;
+          globals = sg;
+          facts = sf;
+          lengths = sn;
+          plan = sp;
+          dirty = sd;
+        } in
+      let (v, e, h) = found (loaded job s (add_lit offset m)) (λ (v : Shape). walk job fs n rest (push v deep s) next) h in
+      let (fits, holds) = loaded-sound job it setup env final s r.start r.now tm (add_lit offset m) v r.world e in
+      let place : count env (add_lit offset m) ≡ w + offset = omega (count-add_lit env offset m, r.stack.0) in
+      let fits : leb (w + offset + 4) it.size ≡ true = rw place at fits in
+      goes
+        {st' = record {
+          stack = word tm (w + offset) ∷ l;
+          locals = tl;
+          globals = tg;
+          memory = tm;
+          choices = tc;
+        }}
+        (λ k. rw fits refl)
+        (ih env final _ next _ h
+          (record {
+            start = r.start;
+            now = r.now;
+            stack = (rw place at holds, r.stack.1);
+            locals = r.locals;
+            globals = r.globals;
+            world = r.world;
+          }))
+  load-sound n offset rest ih env final (record { stack = num _ ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack
+  load-sound n offset rest ih env final _ next st h r = absurd (grind_qf h)
+
+  pub store-sound : (n offset : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (store offset rest)
+  unfolding walk run
+  store-sound n offset rest ih env final (record {
+        stack = v ∷ num m ∷ deep; locals = sl; globals = sg; facts = sf; lengths = sn; plan = sp; dirty = sd
+      }) next
+      (record { stack = w ∷ p ∷ l; locals = tl; globals = tg; memory = tm; choices = tc }) h r =
+      let s : Known = record {
+          stack = v ∷ num m ∷ deep;
+          locals = sl;
+          globals = sg;
+          facts = sf;
+          lengths = sn;
+          plan = sp;
+          dirty = sd;
+        } in
+      let (s', e, h) =
+        found (stored job s (add_lit offset m) v)
+          (λ (s' : Known). walk job fs n rest (record s' { stack = deep }) next) h in
+      let (fits, by) =
+        stored-sound job it setup env final s r.start r.now tm (add_lit offset m) v w s' r.world r.stack.0 e in
+      let place : count env (add_lit offset m) ≡ p + offset = omega (count-add_lit env offset m, r.stack.1.0) in
+      let fits : leb (p + offset + 4) it.size ≡ true = rw place at fits in
+      goes
+        {st' = record {
+          stack = l;
+          locals = tl;
+          globals = tg;
+          memory = put tm (p + offset) w;
+          choices = tc;
+        }}
+        (λ k. rw fits refl)
+        (ih env final (record s { stack = deep; plan = by.plan; dirty = by.dirty }) next _ (rw by.is at h)
+          (record {
+            start = r.start;
+            now = by.now';
+            stack = r.stack.1.1;
+            locals = r.locals;
+            globals = r.globals;
+            world = rw place at by.world;
+          }))
+  store-sound n offset rest ih env final (record { stack = _ ∷ num _ ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack
+  store-sound n offset rest ih env final (record { stack = _ ∷ num _ ∷ _; .. }) next (record { stack = _ ∷ []; .. })
+      h r =
+      absurd r.stack.1
+  store-sound n offset rest ih env final _ next st h r = absurd (grind_qf h)
+
+  pub v128_load-sound : (n offset : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (v128_load offset rest)
+  unfolding walk run
+  v128_load-sound n offset rest ih env final (record {
+        stack = num m ∷ deep; locals = sl; globals = sg; facts = sf; lengths = sn; plan = sp; dirty = sd
+      }) next
+      (record { stack = w ∷ l; locals = tl; globals = tg; memory = tm; choices = tc }) h r =
+      let s : Known = record {
+          stack = num m ∷ deep;
+          locals = sl;
+          globals = sg;
+          facts = sf;
+          lengths = sn;
+          plan = sp;
+          dirty = sd;
+        } in
+      let (v, e, h) = found (loaded_four job s (add_lit offset m)) (λ (v : Shape). walk job fs n rest (push v deep s) next) h in
+      let (fits, holds) = loaded_four-sound job it setup env final s r.start r.now tm (add_lit offset m) v r.world e in
+      let place : count env (add_lit offset m) ≡ w + offset = omega (count-add_lit env offset m, r.stack.0) in
+      let fits : leb (w + offset + 16) it.size ≡ true = rw place at fits in
+      goes
+        {st' = record {
+          stack = words tm (w + offset) ∷ l;
+          locals = tl;
+          globals = tg;
+          memory = tm;
+          choices = tc;
+        }}
+        (λ k. rw fits refl)
+        (ih env final _ next _ h
+          (record {
+            start = r.start;
+            now = r.now;
+            stack = (rw place at holds, r.stack.1);
+            locals = r.locals;
+            globals = r.globals;
+            world = r.world;
+          }))
+  v128_load-sound n offset rest ih env final (record { stack = num _ ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack
+  v128_load-sound n offset rest ih env final _ next st h r = absurd (grind_qf h)
+
+  pub v128_store-sound : (n offset : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (v128_store offset rest)
+  unfolding walk run
+  v128_store-sound n offset rest ih env final (record {
+        stack = v ∷ num m ∷ deep; locals = sl; globals = sg; facts = sf; lengths = sn; plan = sp; dirty = sd
+      }) next
+      (record { stack = w ∷ p ∷ l; locals = tl; globals = tg; memory = tm; choices = tc }) h r =
+      let s : Known = record {
+          stack = v ∷ num m ∷ deep;
+          locals = sl;
+          globals = sg;
+          facts = sf;
+          lengths = sn;
+          plan = sp;
+          dirty = sd;
+        } in
+      let (s', e, h) =
+        found (stored_four job s (add_lit offset m) v)
+          (λ (s' : Known). walk job fs n rest (record s' { stack = deep }) next) h in
+      let (fits, by) =
+        stored_four-sound job it setup env final s r.start r.now tm (add_lit offset m) v w s' r.world r.stack.0 e in
+      let place : count env (add_lit offset m) ≡ p + offset = omega (count-add_lit env offset m, r.stack.1.0) in
+      let fits : leb (p + offset + 16) it.size ≡ true = rw place at fits in
+      goes
+        {st' = record {
+          stack = l;
+          locals = tl;
+          globals = tg;
+          memory = put_words tm (p + offset) w;
+          choices = tc;
+        }}
+        (λ k. rw fits refl)
+        (ih env final (record s { stack = deep; plan = by.plan; dirty = by.dirty }) next _ (rw by.is at h)
+          (record {
+            start = r.start;
+            now = by.now';
+            stack = r.stack.1.1;
+            locals = r.locals;
+            globals = r.globals;
+            world = rw place at by.world;
+          }))
+  v128_store-sound n offset rest ih env final (record { stack = _ ∷ num _ ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack
+  v128_store-sound n offset rest ih env final (record { stack = _ ∷ num _ ∷ _; .. }) next (record { stack = _ ∷ []; .. })
+      h r =
+      absurd r.stack.1
+  v128_store-sound n offset rest ih env final _ next st h r = absurd (grind_qf h)
+
+  pub br_if-sound : (n l : ℕ) (rest : Code) → Sound n rest → Sound (suc n) (br_if l rest)
+  unfolding walk run
+  br_if-sound n l rest ih env final (record {
+        stack = v ∷ deep; locals = sl; globals = sg; facts = sf; lengths = sn; plan = sp; dirty = sd
+      }) next
+      (record { stack = w ∷ below; locals = tl; globals = tg; memory = tm; choices = tc }) h r =
+      let s : Known = record {
+          stack = deep;
+          locals = sl;
+          globals = sg;
+          facts = sf;
+          lengths = sn;
+          plan = sp;
+          dirty = sd;
+        } in
+      let st : State = record { stack = below; locals = tl; globals = tg; memory = tm; choices = tc } in
+      let related : Related job it env final s st = record {
+          start = r.start;
+          now = r.now;
+          stack = r.stack.1;
+          locals = r.locals;
+          globals = r.globals;
+          world = r.world;
+        } in
+      let (s', r', h') =
+        fork-sound job it setup env final v s
+          (λ taken s'. cond taken (next (jumped l) s') (walk job fs n rest s' next)) st w related h r.stack.0 in
+      by_test (eqb w 0)
+        (λ zero_there.
+          goes (λ k. rw zero_there refl) (ih env final s' next st (rw zero_there at h') r'))
+        λ other. stops (jumped l) s' (λ k. rw other refl) r' (rw other at h')
+  br_if-sound n l rest ih env final (record { stack = []; .. }) next st h r = absurd (grind_qf h)
+  br_if-sound n l rest ih env final (record { stack = _ ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack

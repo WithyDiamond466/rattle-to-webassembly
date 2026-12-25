@@ -1,0 +1,289 @@
+//! The program's statics, as the bytes that memory starts with.
+
+use crate::Queue;
+use base::ItemId;
+use layout::{Concrete, ItemMap, Kind, Layouts, ShapeId};
+use mir::{Constant, Declaration, Generics, List, PackedDeclaration, Term, Ty};
+use std::collections::HashMap;
+
+const MOST: u64 = 1 << 28;
+
+#[derive(Drop)]
+pub(crate) struct Statics {
+    /// The first address. The stack is below.
+    pub(crate) start: u32,
+    declared: HashMap<u64, PackedDeclaration>,
+    addresses: HashMap<u64, u32>,
+    order: Vec<ItemId>,
+    done: usize,
+    /// Where a panic's text is told, or 0 if no code has one.
+    pub(crate) message: u32,
+    /// The bytes from `start`. What is after them is zero.
+    bytes: Vec<u8>,
+    pub(crate) end: u32,
+}
+
+fn layouts_of<'a>(terms: &List<'_, Term<'_>>, items: &'a ItemMap) -> Result<Layouts<'a>, String> {
+    let generics = Generics { parameter_count: 0, terms: terms.clone() };
+    let mut lookup = items;
+    match Layouts::new(&generics, &mut lookup) {
+        Ok(layouts) => Ok(layouts),
+        Err(_) => Err(String::from("a declaration is missing")),
+    }
+}
+
+fn shape_of(layouts: &Layouts<'_>, ty: Ty) -> Result<ShapeId, String> {
+    match layouts.shape(ty) {
+        Some(shape) => Ok(shape),
+        None => Err(format!("the type {ty:?} has no layout")),
+    }
+}
+
+impl Statics {
+    pub(crate) fn new(start: u32) -> Self {
+        Statics {
+            start,
+            declared: HashMap::new(),
+            addresses: HashMap::new(),
+            order: Vec::new(),
+            done: 0,
+            message: 0,
+            bytes: Vec::new(),
+            end: start,
+        }
+    }
+
+    pub(crate) fn declare(&mut self, id: ItemId, declaration: &PackedDeclaration) {
+        if let Declaration::Static(_) | Declaration::ThreadLocal(_) = declaration.get() {
+            self.declared.insert(id.to_bits(), declaration.clone());
+        }
+    }
+
+    /// Gives the static room when it is first named.
+    pub(crate) fn address_of(&mut self, id: ItemId, items: &ItemMap) -> Result<u32, String> {
+        if let Some(address) = self.addresses.get(&id.to_bits()) {
+            return Ok(*address);
+        }
+        let Some(declaration) = self.declared.get(&id.to_bits()) else {
+            return Err(format!("there is no static with id {:x}", id.to_bits()));
+        };
+        let declaration = declaration.clone();
+        // A thread local starts as zeros, and there is one thread.
+        let (terms, ty, is_zero) = match declaration.get() {
+            Declaration::Static(it) => (it.terms, it.ty, false),
+            Declaration::ThreadLocal(it) => (it.terms, it.ty, true),
+            _ => return Err(String::from("a static is something else")),
+        };
+        let layouts = layouts_of(&terms, items)?;
+        let layout = layouts.layout(shape_of(&layouts, ty)?);
+        if layout.size() > MOST || layout.align() > 4096 {
+            return Err(format!("a static of {} bytes isn't supported", layout.size()));
+        }
+        let address = self.reserve(layout.size() as u32, layout.align().max(16) as u32);
+        self.addresses.insert(id.to_bits(), address);
+        if !is_zero {
+            self.order.push(id);
+        }
+        Ok(address)
+    }
+
+    /// In MIR, an `extern "C" fn` pointer is the address of a constant that has an ordinary pointer to the function, and
+    /// nothing else has one. Such a function also has a static that describes it.
+    fn function_for_c(&self, id: ItemId) -> Option<ItemId> {
+        let Declaration::Static(it) = self.declared.get(&id.to_bits())?.get() else {
+            return None;
+        };
+        let function = only_function(&it.initial)?;
+        if self.declared.contains_key(&function.child("extern-crossing").to_bits()) { Some(function) } else { None }
+    }
+
+    /// Room for something that isn't a static, or not yet known.
+    pub(crate) fn reserve(&mut self, size: u32, align: u32) -> u32 {
+        let address = self.end.next_multiple_of(align);
+        self.end = address + size;
+        address
+    }
+
+    /// Two words: the address and the length of the text of a panic.
+    pub(crate) fn message(&mut self) -> u32 {
+        if self.message == 0 {
+            self.message = self.reserve(8, 4);
+        }
+        self.message
+    }
+
+    pub(crate) fn poke(&mut self, address: u32, value: u32) {
+        self.put(address, &value.to_le_bytes());
+    }
+
+    fn put(&mut self, address: u32, bytes: &[u8]) {
+        let start = (address - self.start) as usize;
+        // Memory starts as zeros.
+        if start >= self.bytes.len() && bytes.iter().all(|byte| *byte == 0) {
+            return;
+        }
+        self.bytes.resize(self.bytes.len().max(start + bytes.len()), 0);
+        for (index, byte) in bytes.iter().enumerate() {
+            self.bytes[start + index] = *byte;
+        }
+    }
+
+    /// The bytes that memory starts with, from `start`.
+    pub(crate) fn data(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl<'a> Queue<'a> {
+    /// What a pointer to this static is: its address, or a position in the table of functions.
+    pub(crate) fn pointer_to(&mut self, id: ItemId, items: &ItemMap) -> Result<u32, String> {
+        match self.statics.function_for_c(id) {
+            Some(function) => Ok(self.entry(function, true)),
+            None => self.statics.address_of(id, items),
+        }
+    }
+
+
+    /// Writes the next static that is named, if there is one. It may name more of them.
+    pub(crate) fn write_static(&mut self, items: &ItemMap) -> Result<bool, String> {
+        let Some(id) = self.statics.order.get(self.statics.done).copied() else {
+            return Ok(false);
+        };
+        self.statics.done += 1;
+        let Some(declaration) = self.statics.declared.get(&id.to_bits()) else {
+            return Ok(true);
+        };
+        let declaration = declaration.clone();
+        let Declaration::Static(it) = declaration.get() else {
+            return Ok(true);
+        };
+        let layouts = layouts_of(&it.terms, items)?;
+        let shape = shape_of(&layouts, it.ty)?;
+        let generics = Generics { parameter_count: 0, terms: it.terms.clone() };
+        let Ok(environment) = self.types.instantiate(&generics, &[]) else {
+            return Err(String::from("a static has unknown types"));
+        };
+        let mut terms = Vec::new();
+        for index in 0..environment.len() {
+            terms.push(environment.lookup(index).ok());
+        }
+        let start = self.statics.address_of(id, items)?;
+        let mut from = Source { layouts: &layouts, terms, items };
+        self.write(&mut from, shape, &it.initial, start)?;
+        Ok(true)
+    }
+
+    fn write(
+        &mut self,
+        from: &mut Source<'_, '_>,
+        shape: ShapeId,
+        constant: &Constant<'_>,
+        at: u32,
+    ) -> Result<(), String> {
+        let layouts = from.layouts;
+        let size = layouts.layout(shape).size() as usize;
+        match constant {
+            Constant::Scalar(_, bits) => {
+                self.statics.put(at, &bits.to_le_bytes()[..size]);
+            }
+            Constant::Aggregate(_, variant, fields) => {
+                if let Kind::Array(_) | Kind::Simd(_) = layouts.kind(shape) {
+                    let mut place = at;
+                    for field in fields.clone() {
+                        let Some(element) = layouts.element(shape) else {
+                            return Err(String::from("an array has no elements"));
+                        };
+                        self.write(from, element, &field, place)?;
+                        place += layouts.layout(element).size() as u32;
+                    }
+                    return Ok(());
+                }
+                let Some(it) = layouts.find_shape(shape) else {
+                    return Err(String::from("a type has no shape"));
+                };
+                for (index, field) in fields.clone().enumerate() {
+                    let (Some(offset), Some(own)) = (
+                        it.offset(*variant, index as u64),
+                        layouts.field(shape, *variant, index as u64),
+                    ) else {
+                        return Err(format!("a type has no known field {index}"));
+                    };
+                    self.write(from, own, &field, at + offset as u32)?;
+                }
+                if let Some(number) = it.tag_of_variant(*variant) {
+                    let start = at + it.tag().offset() as u32;
+                    self.statics.put(start, &number.to_le_bytes()[..it.tag().size() as usize]);
+                }
+            }
+            Constant::Repeat(_, count, element) => {
+                let Some(own) = layouts.element(shape) else {
+                    return Err(String::from("an array has no elements"));
+                };
+                let step = layouts.layout(own).size() as u32;
+                for index in 0..*count as u32 {
+                    self.write(from, own, &element.get(), at + index * step)?;
+                }
+            }
+            Constant::Static(id, offset) => {
+                let address = self.pointer_to(*id, from.items)? as u64 + *offset;
+                self.statics.put(at, &address.to_le_bytes());
+            }
+            Constant::Function(id, arguments) => {
+                let mut own = Vec::new();
+                for argument in arguments.clone() {
+                    own.push(from.term(argument)?);
+                }
+                let Some(copy) = self.instance(*id, own) else {
+                    return Err(String::from("a static names a function that has no finished copy"));
+                };
+                let entry = self.entry(copy, false) as u64;
+                self.statics.put(at, &entry.to_le_bytes());
+            }
+            Constant::Table(witness) => {
+                let address = self.table_of(from.term(*witness)?)? as u64;
+                self.statics.put(at, &address.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn only_function(constant: &Constant<'_>) -> Option<ItemId> {
+    match constant {
+        Constant::Function(id, arguments) if arguments.len() == 0 => Some(*id),
+        Constant::Aggregate(_, 0, fields) => {
+            let mut found = None;
+            for field in fields.clone() {
+                match (only_function(&field), found) {
+                    (Some(id), None) => found = Some(id),
+                    (Some(_), Some(_)) => return None,
+                    // The other field is a `()`.
+                    (None, _) => {
+                        let Constant::Scalar(Ty::Unit, _) = &field else {
+                            return None;
+                        };
+                    }
+                }
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
+/// What the constants of one static refer to.
+#[derive(Drop)]
+struct Source<'s, 'l> {
+    layouts: &'s Layouts<'l>,
+    terms: Vec<Option<Concrete>>,
+    items: &'s ItemMap,
+}
+
+impl<'s, 'l> Source<'s, 'l> {
+    fn term(&self, index: u32) -> Result<Concrete, String> {
+        match self.terms.get(index as usize) {
+            Some(Some(it)) => Ok(*it),
+            _ => Err(String::from("a static names an unknown type")),
+        }
+    }
+}

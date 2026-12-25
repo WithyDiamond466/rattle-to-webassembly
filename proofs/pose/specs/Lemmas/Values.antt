@@ -1,0 +1,374 @@
+-- Each operation's result has the shape that the checker gives it.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.pose.specs.Check use
+    Known, Shape, any, as_real, flag, if_small, made_one, made_two, most, num, real,
+    same_term, scale, shape_one, shape_two, small, vec, with_sign_of
+use Rattle.pose.specs.Check as Check
+from Rattle.pose.specs.Lemmas.Floats use
+    add-canonicalize, canonicalize-is_nan, canonicalize-keeps, div-canonicalize, lt-canonicalize, mul-canonicalize,
+    one_float, rem_by_one, spelled-lt, sqrt-canonicalize, sub-canonicalize, value-copysign, value-neg, value-spelled,
+    whole-canonicalize
+from Rattle.pose.specs.Lemmas.Numbers use by_test, count-add, count-scale, eq_of, lt_of, some_same
+from Rattle.pose.specs.Lemmas.Places use Setup, small-sound
+from Rattle.pose.specs.Lemmas.Related use Holds, Long, Near, Spells
+from Rattle.pose.specs.Lemmas.Shapes use and_left, and_right
+from Rattle.pose.specs.Lemmas.Terms use Facts, most-sound, outcome, same_term-sound
+from Rattle.pose.specs.Plan use
+    Arrays, Env, Job, Num, One, Term, Two, apply_one, apply_two, bits, count, eval, fetch, given, lit, minus,
+    negate, one, plus, product, quotient, remainder, root, term, two, value, whole
+from Rattle.pose.specs.Same use Call
+from Rattle.pose.specs.Wasm use
+    Binary, Unary, alone, bit, both, f32_add, f32_convert_i32_u, f32_copysign, f32_div, f32_lt, f32_mul, f32_neg,
+    f32_sqrt, f32_sub, f32_trunc, f32x4_add, f32x4_extract_lane, f32x4_mul, f32x4_splat, float, four, i32_add, i32_and, i32_eqz, i32_lt_u, i32_mul, i32_shl, i32_sub, i32_wrap_i64,
+    i64_add, i64_extend_i32_u, i64_lt_u, lane, lanes, reinterpret, spelled
+from RattleIeee.Arithmetic use add, div, mul, rem, sqrt, sub, to_whole, toward_zero
+use RattleIeee.Arithmetic as Ieee
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary32, canonicalize, fin, inf, is_nan, is_sign_negative, nan, neg, with_sign
+from RattleIntegers.Integer use pos
+from RattleSep.Proofs.Ieee.Bits use of_bits-fits
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Fits use
+    add-fits, div-fits, mul-fits, nan-fits, of_int-fits, sqrt-fits, sub-fits, to_whole-fits
+from RattleSep.Proofs.Ieee.Nan use
+    Canonical, add_canonical, div_canonical, is_nan-of_int, mul_canonical, sqrt_canonical, sub_canonical, to_whole_canonical
+from RattleTriples.Tests use T
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+value-fits : (b : ℕ) → T (fits binary32 (value b))
+value-fits b = by_test (is_nan (float b))
+    (λ h. rw (canonicalize-is_nan (float b) h) (nan-fits binary32))
+    λ h. rw (canonicalize-keeps (float b) h) (of_bits-fits binary32 b)
+
+same_sign : (x y : Float)
+    → canonicalize (with_sign (is_sign_negative x) (sub binary32 (canonicalize x) y))
+      ≡ canonicalize (with_sign (is_sign_negative (canonicalize x)) (sub binary32 (canonicalize x) y))
+same_sign (nan _ _ _) y = refl
+same_sign (inf _) y = refl
+same_sign (fin _ _ _) y = refl
+
+turned : (b o : Bool) → bit (eqb (bit (beq b o)) 0) ≡ bit (beq (not b) o)
+turned true true = refl
+turned true false = refl
+turned false true = refl
+turned false false = refl
+
+as_bit : (o : Bool) → bit o ≡ bit (beq true o)
+as_bit true = refl
+as_bit false = refl
+
+copied : (t : Float) (a b : ℕ)
+    → Spells a (sub binary32 t (to_whole toward_zero binary32 t))
+    → Spells b t
+    → Spells (a % 2 ^ 31 + b / 2 ^ 31 * 2 ^ 31) (rem binary32 t one_float)
+copied t a b (a_short, a_is) (b_short, b_is) = (
+    omega (a_short, b_short),
+    value-copysign a b a_short b_short
+    ∙ ap (λ (x : Float). canonicalize (with_sign (is_sign_negative (float b)) x))
+      (a_is ∙ ap (λ (x : Float). sub binary32 x (to_whole toward_zero binary32 x)) (sym b_is))
+    ∙ same_sign (float b) (to_whole toward_zero binary32 (value b))
+    ∙ rem_by_one (value b) (value-fits b)
+    ∙ ap (λ (x : Float). rem binary32 x one_float) b_is)
+
+-- Four lanes put together, and taken apart again.
+pub lanes_are : (a b c d : ℕ)
+    → a < 2 ^ 32 → b < 2 ^ 32 → c < 2 ^ 32 → d < 2 ^ 32
+    → (lane 0 (four a b c d) ≡ a) × (lane 1 (four a b c d) ≡ b) × (lane 2 (four a b c d) ≡ c) × (lane 3 (four a b c d) ≡ d)
+lanes_are a b c d ha hb hc hd =
+    (omega (ha, hb, hc, hd), omega (ha, hb, hc, hd), omega (ha, hb, hc, hd), omega (ha, hb, hc, hd))
+
+pub four-Holds : (env : Env) (start : Arrays) (p q r s : Term) (a b c d : ℕ)
+    → Spells a (eval env start p)
+    → Spells b (eval env start q)
+    → Spells c (eval env start r)
+    → Spells d (eval env start s)
+    → Holds env start (vec p q r s) (four a b c d)
+four-Holds env start p q r s a b c d hp hq hr hs =
+    let are = lanes_are a b c d hp.0 hq.0 hr.0 hs.0 in rw (are.0, are.1, are.2, are.3) (hp, hq, hr, hs)
+
+mod _ (job : Job) (it : Call) (setup : Setup job it) (env : Env) (start : Arrays) (s : Known) (near : Near job it env)
+    (facts : Facts env start s.facts) (long : Long job it s.lengths) where
+  pub as_real-sound : (a : Shape) (t : Term) (v : ℕ)
+      → as_real job a ≡ some t
+      → Holds env start a v
+      → Spells v (eval env start t)
+  unfolding as_real eval
+  as_real-sound (real t) u v h held = rw (← some_same h) held
+  as_real-sound (num (lit b)) u v h held = go (ltb b (2 ^ 32)) refl h
+    where
+      go : (r : Bool)
+          → ltb b (2 ^ 32) ≡ r
+          → cond r (some (bits b)) none ≡ some u
+          → Spells v (eval env start u)
+      go false e h = absurd (grind_qf h)
+      go true e h = rw (← some_same h) (omega (lt_of _ _ e, held), ap value held)
+  as_real-sound (num (term c x (lit m))) u v h held =
+      go (eqb c 1 && eqb m 0 && ltb x (length job.takes)) refl h
+    where
+      go : (r : Bool)
+          → (eqb c 1 && eqb m 0 && ltb x (length job.takes)) ≡ r
+          → cond r (some (given x)) none ≡ some u
+          → Spells v (eval env start u)
+      go false e h = absurd (grind_qf h)
+      go true e h =
+          let first : c ≡ 1 = grind e in
+          let second : m ≡ 0 = grind e in
+          let known : x < length job.takes = grind e in
+          let same : v ≡ env.vars x = held ∙ rw (first, second) omega in
+          rw (← some_same h)
+            (omega (same, near.words.vars x),
+              ap value (same ∙ near.vars x known) ∙ sym (near.reals x))
+  as_real-sound _ u v h held = absurd (grind_qf h)
+
+  made_one-sound : (f : One) (a : Shape) (v w : ℕ)
+      → ((x : Float) → Spells v x → Spells w (apply_one f x))
+      → Holds env start a v
+      → Holds env start (made_one job f a) w
+  unfolding made_one eval
+  made_one-sound f a v w makes held = go (as_real job a) refl
+    where
+      go : (r : Option Term)
+          → as_real job a ≡ r
+          → Holds env start (elim r as (λ _. Shape) [ none ↦ any | some t ↦ real (one f t) ]) w
+      go none e = tt
+      go (some t) e = makes _ (as_real-sound a t v e held)
+
+  made_two-sound : (f : Two) (a b : Shape) (v v' w : ℕ)
+      → ((x y : Float) → Spells v x → Spells v' y → Spells w (apply_two f x y))
+      → Holds env start a v
+      → Holds env start b v'
+      → Holds env start (made_two job f a b) w
+  unfolding made_two eval
+  made_two-sound f a b v v' w makes held held' = go (as_real job a) refl (as_real job b) refl
+    where
+      go : (r : Option Term)
+          → as_real job a ≡ r
+          → (r' : Option Term)
+          → as_real job b ≡ r'
+          → Holds env start
+            (elim r as (λ _. Shape) [
+            | none ↦ any
+            | some t ↦ elim r' as (λ _. Shape) [ none ↦ any | some u ↦ real (two f t u) ]
+            ])
+            w
+      go none e r' e' = tt
+      go (some t) e none e' = tt
+      go (some t) e (some u) e' = makes _ _ (as_real-sound a t v e held) (as_real-sound b u v' e' held')
+
+  if_small-sound : (n : Num) (w : ℕ) → w ≡ count env n → Holds env start (if_small job s n) (w % 2 ^ 32)
+  unfolding if_small
+  if_small-sound n w same = go (small job s n) refl
+    where
+      go : (c : Bool) → small job s n ≡ c → Holds env start (cond c (num n) any) (w % 2 ^ 32)
+      go false e = tt
+      go true e = let below = small-sound job it setup env start s n near facts long e in omega (same, below)
+
+  pub shape_one-sound : (op : Unary) (a : Shape) (c v : ℕ)
+      → Holds env start a v
+      → Holds env start (shape_one job s op a) (alone op c v)
+  unfolding shape_one alone eval
+  shape_one-sound i32_eqz (num (lit m)) c v h = rw h refl
+  shape_one-sound i32_eqz (flag b test) c v h = rw h (turned b (outcome env start test))
+  shape_one-sound i32_eqz _ c v h = tt
+  shape_one-sound i32_wrap_i64 (num n) c v h = if_small-sound n v h
+  shape_one-sound i32_wrap_i64 _ c v h = tt
+  shape_one-sound i64_extend_i32_u a c v h = h
+  shape_one-sound reinterpret a c v h = h
+  shape_one-sound f32_convert_i32_u (num n) c v h = (
+      spelled-lt c _ (of_int-fits binary32 (pos v)),
+      value-spelled c _ (of_int-fits binary32 (pos v)) (λ never. absurd (rw (is_nan-of_int binary32 (pos v)) at never))
+      ∙ ap (λ (n : ℕ). of_int binary32 (pos n)) h)
+  shape_one-sound f32_convert_i32_u _ c v h = tt
+  shape_one-sound f32_neg a c v h =
+      made_one-sound negate a v ((v + 2 ^ 31) % 2 ^ 32)
+        (λ x (short, is). (omega, value-neg v short ∙ ap (λ y. canonicalize (neg y)) is)) h
+  shape_one-sound f32_trunc a c v h =
+      made_one-sound whole a v _
+        (λ x (short, is). (
+          spelled-lt c _ (to_whole-fits toward_zero binary32 (float v)),
+          value-spelled c _ (to_whole-fits toward_zero binary32 (float v)) (to_whole_canonical toward_zero binary32 (float v))
+          ∙ sym (whole-canonicalize (float v)) ∙ ap (to_whole toward_zero binary32) is))
+        h
+  shape_one-sound f32_sqrt a c v h =
+      made_one-sound root a v _
+        (λ x (short, is). (
+          spelled-lt c _ (sqrt-fits binary32 (float v)),
+          value-spelled c _ (sqrt-fits binary32 (float v)) (sqrt_canonical binary32 (float v))
+          ∙ sym (sqrt-canonicalize (float v)) ∙ ap (sqrt binary32) is))
+        h
+
+  shape_one-sound f32x4_splat a c v h = go (as_real job a) refl
+    where
+      go : (r : Option Term)
+          → as_real job a ≡ r
+          → Holds env start (elim r as (λ _. Shape) [ none ↦ any | some t ↦ vec t t t t ]) (four v v v v)
+      go none e = tt
+      go (some t) e =
+          let is : Spells v (eval env start t) = as_real-sound a t v e h in
+          four-Holds env start t t t t v v v v is is is is
+  shape_one-sound (f32x4_extract_lane k) (vec p q r u) c v h =
+      by_test (eqb k 0) (λ e. let k_is = eq_of k 0 e in rw (e, k_is) h.0) λ e0.
+        by_test (eqb k 1) (λ e. let k_is = eq_of k 1 e in rw (e0, e, k_is) h.1) λ e1.
+          by_test (eqb k 2) (λ e. let k_is = eq_of k 2 e in rw (e0, e1, e, k_is) h.2) λ e2.
+            by_test (eqb k 3) (λ e. let k_is = eq_of k 3 e in rw (e0, e1, e2, e, k_is) h.3) λ e3.
+              rw (e0, e1, e2, e3) tt
+  shape_one-sound (f32x4_extract_lane _) _ c v h = tt
+
+  num_num : (m n : Num) (v w c : ℕ) → v ≡ count env m → w ≡ count env n
+      → Holds env start (if_small job s (Check.add m n)) ((v + w) % 2 ^ 32)
+  num_num m n v w c h h' = if_small-sound (Check.add m n) (v + w) (omega (h, h', count-add env m n))
+
+  long_sum : (m n : Num) (v w c : ℕ) → v ≡ count env m → w ≡ count env n
+      → Holds env start (if_small job s (Check.add m n)) ((v + w) % 2 ^ 64)
+  unfolding if_small
+  long_sum m n v w c h h' = go (small job s (Check.add m n)) refl
+    where
+      go : (r : Bool)
+          → small job s (Check.add m n) ≡ r
+          → Holds env start (cond r (num (Check.add m n)) any) ((v + w) % 2 ^ 64)
+      go false e = tt
+      go true e =
+          let below = small-sound job it setup env start s (Check.add m n) near facts long e in
+          omega (h, h', count-add env m n, below)
+
+  -- An operation that rounds: its result spells the rounded value.
+  rounding : (f : Two) (op : Float → Float → Float) (a b : Shape) (c v w : ℕ)
+      → ((x y : Float) → T (fits binary32 (op x y)))
+      → ((x y : Float) → Canonical (op x y))
+      → ((x y : Float) → op (canonicalize x) (canonicalize y) ≡ op x y)
+      → apply_two f ≡ op
+      → Holds env start a v
+      → Holds env start b w
+      → Holds env start (made_two job f a b) (spelled c (op (float v) (float w)))
+  rounding f op a b c v w op_fits one_nan respects is h h' =
+      made_two-sound f a b v w (spelled c (op (float v) (float w)))
+        (λ x y (_, x_is) (_, y_is). (
+          spelled-lt c _ (op_fits (float v) (float w)),
+          value-spelled c _ (op_fits (float v) (float w)) (one_nan (float v) (float w))
+          ∙ sym (respects (float v) (float w)) ∙ ap₂ op x_is y_is ∙ ap (λ (g : Float → Float → Float). g x y) (sym is)))
+        h h'
+
+  -- The same in each of four lanes.
+  four_rounded : (f : Two) (op : Float → Float → Float) (p q r u p' q' r' u' : Term) (c v w : ℕ)
+      → ((x y : Float) → T (fits binary32 (op x y)))
+      → ((x y : Float) → Canonical (op x y))
+      → ((x y : Float) → op (canonicalize x) (canonicalize y) ≡ op x y)
+      → apply_two f ≡ op
+      → Holds env start (vec p q r u) v
+      → Holds env start (vec p' q' r' u') w
+      → Holds env start (vec (two f p p') (two f q q') (two f r r') (two f u u')) (lanes c op v w)
+  unfolding made_two as_real
+  four_rounded f op p q r u p' q' r' u' c v w op_fits one_nan respects is h h' =
+      let one = λ (t t' : Term) (k : ℕ) (h : Spells (lane k v) (eval env start t)) (h' : Spells (lane k w) (eval env start t')).
+        rounding f op (real t) (real t') (c / 2 ^ (24 * k)) (lane k v) (lane k w) op_fits one_nan respects is h h' in
+      four-Holds env start _ _ _ _ _ _ _ _ (one p p' 0 h.0 h'.0) (one q q' 1 h.1 h'.1) (one r r' 2 h.2 h'.2)
+        (one u u' 3 h.3 h'.3)
+
+  sign_shape : (t u : Term) (v w : ℕ)
+      → Spells v (eval env start t)
+      → Spells w (eval env start u)
+      → Holds env start (with_sign_of t u) (v % 2 ^ 31 + w / 2 ^ 31 * 2 ^ 31)
+  unfolding with_sign_of eval
+  sign_shape (two minus t (one whole t')) u v w h h' = go (same_term t t' && same_term t u) refl
+    where
+      go : (r : Bool)
+          → (same_term t t' && same_term t u) ≡ r
+          → Holds env start (cond r (real (two remainder t (bits 0x3f800000))) any) (v % 2 ^ 31 + w / 2 ^ 31 * 2 ^ 31)
+      go false e = tt
+      go true e =
+          let first = same_term-sound t t' (and_left (same_term t t') (same_term t u) e) in
+          let second = same_term-sound t u (and_right (same_term t t') (same_term t u) e) in
+          copied (eval env start t) v w (h.0, h.1
+            ∙ ap (λ (r : Term). sub binary32 (eval env start t) (to_whole toward_zero binary32 (eval env start r)))
+              (sym first)) (h'.0, h'.1 ∙ ap (eval env start) (sym second))
+  sign_shape _ _ v w h h' = tt
+
+  pub shape_two-sound : (op : Binary) (a b : Shape) (c v w : ℕ)
+      → Holds env start a v
+      → Holds env start b w
+      → Holds env start (shape_two job s op a b) (both op c v w)
+  unfolding shape_two both eval
+  shape_two-sound i32_lt_u (num m) (num n) c v w h h' = rw (h, h') (as_bit _)
+  shape_two-sound i32_lt_u _ _ c v w h h' = tt
+  shape_two-sound i64_lt_u (num m) (num n) c v w h h' = rw (h, h') (as_bit _)
+  shape_two-sound i64_lt_u _ _ c v w h h' = tt
+  shape_two-sound i32_add (num (lit m)) (num (lit n)) c v w h h' = rw (h, h') refl
+  shape_two-sound i32_add (num (lit m)) (num (term d x n)) c v w h h' = num_num (lit m) (term d x n) v w c h h'
+  shape_two-sound i32_add (num (lit m)) (num (fetch d i n)) c v w h h' = num_num (lit m) (fetch d i n) v w c h h'
+  shape_two-sound i32_add (num (term d x m)) (num n) c v w h h' = num_num (term d x m) n v w c h h'
+  shape_two-sound i32_add (num (fetch d i m)) (num n) c v w h h' = num_num (fetch d i m) n v w c h h'
+  shape_two-sound i32_add _ _ c v w h h' = tt
+  shape_two-sound i64_add (num m) (num n) c v w h h' = long_sum m n v w c h h'
+  shape_two-sound i64_add _ _ c v w h h' = tt
+  shape_two-sound i32_sub (num (lit m)) (num (lit n)) c v w h h' = rw (h, h') refl
+  shape_two-sound i32_sub _ _ c v w h h' = tt
+  shape_two-sound i32_mul (num m) (num (lit k)) c v w h h' =
+      if_small-sound (scale k m) (v * w) (rw (h, h') (omega (count-scale env k m)))
+  shape_two-sound i32_mul _ _ c v w h h' = tt
+  shape_two-sound i32_shl (num m) (num (lit k)) c v w h h' = go (ltb k 32) refl
+    where
+      go : (r : Bool)
+          → ltb k 32 ≡ r
+          → Holds env start (cond r (if_small job s (scale (2 ^ k) m)) any) (v * 2 ^ (w % 32) % 2 ^ 32)
+      go false e = tt
+      go true e =
+          let shift : w % 32 ≡ k = omega (h', lt_of k 32 e) in
+          if_small-sound (scale (2 ^ k) m) (v * 2 ^ (w % 32))
+            (rw (shift, h) (omega (count-scale env (2 ^ k) m)))
+  shape_two-sound i32_shl _ _ c v w h h' = tt
+  shape_two-sound i32_and (num m) (num (lit k)) c v w h h' =
+      go (eqb k 65535 && ltb (most s.facts m) (2 ^ 16)) refl
+    where
+      go : (r : Bool)
+          → (eqb k 65535 && ltb (most s.facts m) (2 ^ 16)) ≡ r
+          → Holds env start (cond r (num m) any) (bit_and v w)
+      go false e = tt
+      go true e =
+          let all : k ≡ 65535 = grind e in
+          let below : most s.facts m < 2 ^ 16 = grind e in
+          let v_short : v < 2 ^ 16 = omega (h, below, most-sound env start near.words s.facts m facts) in
+          ap (bit_and v) (h' ∙ all) ∙ bit_and-two-pow-sub-one 16 v ∙ omega (h, v_short)
+  shape_two-sound i32_and _ _ c v w h h' = tt
+  shape_two-sound f32_lt a b c v w h h' = go (as_real job a) refl (as_real job b) refl
+    where
+      go : (r : Option Term)
+          → as_real job a ≡ r
+          → (r' : Option Term)
+          → as_real job b ≡ r'
+          → Holds env start
+            (elim r as (λ _. Shape) [
+            | none ↦ any
+            | some t ↦ elim r' as (λ _. Shape) [ none ↦ any | some u ↦ flag true (Check.below t u) ]
+            ])
+            (bit (lt (float v) (float w)))
+      go none e r' e' = tt
+      go (some t) e none e' = tt
+      go (some t) e (some u) e' =
+          let x = as_real-sound a t v e h in
+          let y = as_real-sound b u w e' h' in
+          ap bit (sym (lt-canonicalize (float v) (float w)) ∙ ap₂ lt x.1 y.1) ∙ as_bit (lt (eval env start t) (eval env start u))
+  shape_two-sound f32_add a b c v w h h' =
+      rounding plus (Ieee.add binary32) a b c v w (add-fits binary32) (add_canonical binary32) add-canonicalize refl h h'
+  shape_two-sound f32_sub a b c v w h h' =
+      rounding minus (sub binary32) a b c v w (sub-fits binary32) (sub_canonical binary32) sub-canonicalize refl h h'
+  shape_two-sound f32_mul a b c v w h h' =
+      rounding product (mul binary32) a b c v w (mul-fits binary32) (mul_canonical binary32) mul-canonicalize refl h h'
+  shape_two-sound f32_div a b c v w h h' =
+      rounding quotient (div binary32) a b c v w (div-fits binary32) (div_canonical binary32) div-canonicalize refl h h'
+  shape_two-sound f32_copysign (real t) (real u) c v w h h' = sign_shape t u v w h h'
+  shape_two-sound f32_copysign _ _ c v w h h' = tt
+  shape_two-sound f32x4_add (vec p q r u) (vec p' q' r' u') c v w h h' =
+      four_rounded plus (Ieee.add binary32) p q r u p' q' r' u' c v w (add-fits binary32) (add_canonical binary32)
+        add-canonicalize refl h h'
+  shape_two-sound f32x4_add _ _ c v w h h' = tt
+  shape_two-sound f32x4_mul (vec p q r u) (vec p' q' r' u') c v w h h' =
+      four_rounded product (mul binary32) p q r u p' q' r' u' c v w (mul-fits binary32) (mul_canonical binary32)
+        mul-canonicalize refl h h'
+  shape_two-sound f32x4_mul _ _ c v w h h' = tt

@@ -1,0 +1,369 @@
+-- The steps of the source's proof: what storing, copying and multiplying do to the numbers that an array holds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌%◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.pose.specs.Source use
+    Held, Holds, Is, Reals, bodies, covered, in_bone, in_skin, multiplied, placed, posed, solved, stored
+use Rattle.pose.specs.Pose as Pose
+from Rattle.pose.specs.Plan use Arrays, Env, Term, count, eval, fetch, lit, means, term, turns, value, write_all
+from RattleIeee.Arithmetic use add, div, mul, rem, sqrt, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary32, canonicalize, neg
+from RattleIntegers.Integer use pos
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  pub bound : (l : List A) (i : ℕ) {x : A} → get_elem? l i ≡ some x → i < length l
+  bound [] _ found = absurd (grind only found)
+  bound (_ ∷ _) zero _ = omega
+  bound (_ ∷ rest) (suc i) found = omega only (bound rest i found)
+
+  pub set_same : (l : List A) (i : ℕ) (v : A) → i < length l → get_elem? (set l i v) i ≡ some v
+  set_same [] _ _ below = absurd (omega only below)
+  set_same (_ ∷ _) zero _ _ = refl
+  set_same (_ ∷ rest) (suc i) v below = set_same rest i v (omega only below)
+
+  pub set_other : (l : List A) (i k : ℕ) (v : A) → (k ≡ i → ⊥) → get_elem? (set l i v) k ≡ get_elem? l k
+  set_other [] _ _ _ _ = refl
+  set_other (_ ∷ _) zero zero _ differs = absurd (differs refl)
+  set_other (_ ∷ _) zero (suc _) _ _ = refl
+  set_other (_ ∷ _) (suc _) zero _ _ = refl
+  set_other (_ ∷ rest) (suc i) (suc k) v differs = set_other rest i k v λ e. differs (ap suc e)
+
+pub by_equal {ℓ} : {A : Type ℓ} (i k : ℕ) → (i ≡ k → A) → ((i ≡ k → ⊥) → A) → A
+by_equal {A = A} i k same other = pick (eqb i k) refl
+  where
+    pick : (b : Bool) → eqb i k ≡ b → A
+    pick true h = same (grind h)
+    pick false h = other λ e. grind (h, e)
+
+-- One number is stored.
+pub set_holds : (l : List Float) (at : ℕ) (v : Float) (x : Reals) (w : Float)
+    → at < length l
+    → canonicalize v ≡ w
+    → Holds l x
+    → Holds (set l at v) (placed at w x)
+set_holds l at v x w below is holds j u found =
+    by_equal j at
+      (λ same.
+        let there : some u ≡ some v = sym found ∙ ap (get_elem? (set l at v)) same ∙ set_same l at v below in
+        let u_is : u ≡ v = cc there in
+        let here : eqb j at ≡ true = grind same in
+        rw (here) (ap canonicalize u_is ∙ is))
+      (λ other.
+        let here : eqb j at ≡ false = grind other in
+        rw (here) (holds j u (sym (set_other l at j v other) ∙ found)))
+
+-- One entry of a matrix is filled in.
+pub filled : (m : List Float) (i : ℕ) (v : Float) (f : ℕ → Float)
+    → i < length m
+    → v ≡ f i
+    → ((j : ℕ) → j < i → get_elem? m j ≡ some (f j))
+    → (j : ℕ)
+    → j < i + 1
+    → get_elem? (set m i v) j ≡ some (f j)
+filled m i v f below is so_far j h =
+    by_equal j i
+      (λ same. ap (get_elem? (set m i v)) same ∙ set_same m i v below ∙ ap some (is ∙ ap f (sym same)))
+      (λ other. set_other m i j v other ∙ so_far j (omega (h, other)))
+
+pub same_entry : {A : Type 0} {o : Option A} {a b : A} → o ≡ some a → o ≡ some b → a ≡ b
+same_entry first second = cc (first, second)
+
+-- A product's entry in the column c and the row r.
+pub entry : (f g : Reals) (c r : ℕ) (a0 a1 a2 a3 b0 b1 b2 b3 : Float)
+    → r < 4
+    → a0 ≡ f r
+    → a1 ≡ f (4 + r)
+    → a2 ≡ f (8 + r)
+    → a3 ≡ f (12 + r)
+    → b0 ≡ g (c * 4)
+    → b1 ≡ g (c * 4 + 1)
+    → b2 ≡ g (c * 4 + 2)
+    → b3 ≡ g (c * 4 + 3)
+    → add binary32
+        (add binary32 (add binary32 (mul binary32 a0 b0) (mul binary32 a1 b1)) (mul binary32 a2 b2))
+        (mul binary32 a3 b3)
+      ≡ multiplied f g (c * 4 + r)
+entry f g c r a0 a1 a2 a3 b0 b1 b2 b3 h e0 e1 e2 e3 h0 h1 h2 h3 =
+    let row : (c * 4 + r) % 4 ≡ r = omega h in
+    let column : (c * 4 + r) / 4 * 4 ≡ c * 4 = omega h in
+    rw (row, column, e0, e1, e2, e3, h0, h1, h2, h3) refl
+
+-- ---- Storing a plan's sixteen numbers
+
+-- Those of one write leave the other arrays alone.
+pub others_same : (env : Env) (old : Arrays) (x : ℕ) (f : ℕ → Term) (left from : ℕ) (a : Arrays) (y j : ℕ)
+    → eqb y x ≡ false
+    → write_all env old (Pose.sixteen x f left from) a y j ≡ a y j
+unfolding write_all
+others_same env old x f zero from a y j other = refl
+others_same env old x f (suc left) from a y j other =
+    others_same env old x f left (from + 1) _ y j other ∙ rw (other) refl
+
+pub sixteen_stored : (env : Env) (old : Arrays) (x at : ℕ) (f : ℕ → Term) (z : Reals) (left from : ℕ) (a : Arrays)
+    → ((j : ℕ) → count env (term 800 Pose.e (Pose.own j)) ≡ at + j)
+    → ((j : ℕ) → a x j ≡ stored from at (λ n. eval env old (f n)) z j)
+    → (j : ℕ)
+    → write_all env old (Pose.sixteen x f left from) a x j ≡ stored (from + left) at (λ n. eval env old (f n)) z j
+unfolding write_all
+sixteen_stored env old x at f z zero from a index so_far j =
+    let same : from + 0 ≡ from = omega in rw (same) (so_far j)
+sixteen_stored env old x at f z (suc left) from a index so_far j =
+    let step : from + suc left ≡ suc from + left = omega in
+    let next : from + 1 ≡ suc from = omega in
+    rw (step, next)
+      (sixteen_stored env old x at f z left (suc from) _ index
+        (λ j. let itself : eqb x x ≡ true = grind in rw (itself, index from, so_far j) refl) j)
+
+-- What the arrays hold after one write, given what the written one holds.
+mod _
+    (env : Env) (y : Arrays) (a b p inv w out new : List Float) (at : ℕ) (holds : Held a b p inv w out y)
+    (index : (j : ℕ) → count env (term 800 Pose.e (Pose.own j)) ≡ at + j) where
+  other : (x z : ℕ) (f : ℕ → Term) (l : List Float)
+      → eqb z x ≡ false
+      → Holds l (y z)
+      → Holds l (write_all env y (Pose.sixteen x f 16 0) y z)
+  other x z f l apart it j v found = it j v found ∙ sym (others_same env y x f 16 0 y z j apart)
+
+  written : (x : ℕ) (f : ℕ → Term)
+      → Holds new (stored 16 at (λ n. eval env y (f n)) (y x))
+      → Holds new (write_all env y (Pose.sixteen x f 16 0) y x)
+  written x f it j v found = it j v found ∙ sym (sixteen_stored env y x at f (y x) 16 0 y index (λ _. refl) j)
+
+  pub pose_stored :
+      Holds new (stored 16 at (λ n. eval env y (Pose.world n)) (y Pose.w))
+      → Held a b p inv new out (means env Pose.posed y)
+  unfolding means
+  pose_stored it = record {
+    a-held = other Pose.w Pose.a Pose.world a refl holds.a-held;
+    b-held = other Pose.w Pose.b Pose.world b refl holds.b-held;
+    p-held = other Pose.w Pose.p Pose.world p refl holds.p-held;
+    inv-held = other Pose.w Pose.inv Pose.world inv refl holds.inv-held;
+    w-held = written Pose.w Pose.world it;
+    out-held = other Pose.w Pose.out Pose.world out refl holds.out-held;
+  }
+
+  pub skin_stored :
+      Holds new (stored 16 at (λ n. eval env y (Pose.skinned n)) (y Pose.out))
+      → Held a b p inv w new (means env Pose.covered y)
+  unfolding means
+  skin_stored it = record {
+    a-held = other Pose.out Pose.a Pose.skinned a refl holds.a-held;
+    b-held = other Pose.out Pose.b Pose.skinned b refl holds.b-held;
+    p-held = other Pose.out Pose.p Pose.skinned p refl holds.p-held;
+    inv-held = other Pose.out Pose.inv Pose.skinned inv refl holds.inv-held;
+    w-held = other Pose.out Pose.w Pose.skinned w refl holds.w-held;
+    out-held = written Pose.out Pose.skinned it;
+  }
+
+-- ---- One bone
+
+one_nan : (x y : Float) → mul binary32 (canonicalize x) (canonicalize y) ≡ mul binary32 x y
+one_nan x y = grind_qf
+
+abbrev pub dotted : (a0 a1 a2 a3 b0 b1 b2 b3 : Float) → Float
+dotted a0 a1 a2 a3 b0 b1 b2 b3 =
+    add binary32
+      (add binary32 (add binary32 (mul binary32 a0 b0) (mul binary32 a1 b1)) (mul binary32 a2 b2))
+      (mul binary32 a3 b3)
+
+abbrev pub 1·0 : Float
+1·0 = value 0x3f800000
+
+abbrev pub more : (a b c d : Float) → Float
+more a b c d = add binary32 (mul binary32 a b) (mul binary32 c d)
+
+abbrev pub less : (a b c d : Float) → Float
+less a b c d = sub binary32 (mul binary32 a b) (mul binary32 c d)
+
+abbrev pub both : (a b c d : Float) → Float
+both a b c d = sub binary32 (sub binary32 1·0 (mul binary32 a b)) (mul binary32 c d)
+
+abbrev pub rotated : (x y z r p0 p1 p2 : Float) → List Float
+rotated x y z r p0 p1 p2 =
+    let x2 = add binary32 x x in let y2 = add binary32 y y in let z2 = add binary32 z z in
+    both y y2 z z2 ∷ more x y2 r z2 ∷ less x z2 r y2 ∷ value 0
+    ∷ less x y2 r z2 ∷ both x x2 z z2 ∷ more y z2 r x2 ∷ value 0
+    ∷ more x z2 r y2 ∷ less y z2 r x2 ∷ both x x2 y y2 ∷ value 0
+    ∷ p0 ∷ p1 ∷ p2 ∷ 1·0 ∷ []
+
+mod _ (env : Env) (y : Arrays) where
+  abbrev V : Term → Float
+  V = eval env y
+
+  pub dot_is : (f g : ℕ → Term) (a0 a1 a2 a3 b0 b1 b2 b3 : Float)
+      → a0 ≡ V (f 0) → a1 ≡ V (f 1) → a2 ≡ V (f 2) → a3 ≡ V (f 3)
+      → b0 ≡ V (g 0) → b1 ≡ V (g 1) → b2 ≡ V (g 2) → b3 ≡ V (g 3)
+      → dotted a0 a1 a2 a3 b0 b1 b2 b3 ≡ V (Pose.dot f g)
+  unfolding eval
+  dot_is f g a0 a1 a2 a3 b0 b1 b2 b3 e0 e1 e2 e3 h0 h1 h2 h3 = rw (e0, e1, e2, e3, h0, h1, h2, h3) refl
+
+  pub sign_is : (d k s : Float)
+      → d ≡ V (Pose.dot (Pose.quarter Pose.a) (Pose.quarter Pose.b))
+      → k ≡ V Pose.k
+      → s ≡ cond (lt d (value 0)) (canonicalize (neg k)) k
+      → s ≡ V Pose.s
+  unfolding eval
+  sign_is d k s d_is k_is s_is = s_is ∙ rw (d_is, k_is) refl
+
+  pub mixed_is : (j : ℕ) (a b k s : Float)
+      → a ≡ V (Pose.quarter Pose.a j)
+      → b ≡ V (Pose.quarter Pose.b j)
+      → k ≡ V Pose.k
+      → s ≡ V Pose.s
+      → add binary32 (mul binary32 a (sub binary32 1·0 k)) (mul binary32 b s) ≡ V (Pose.mixed j)
+  unfolding eval
+  mixed_is j a b k s a_is b_is k_is s_is = rw (a_is, b_is, k_is, s_is) refl
+
+  pub scale_is : (d : Float)
+      → d ≡ V (Pose.dot Pose.mixed Pose.mixed)
+      → div binary32 1·0 (sqrt binary32 d) ≡ V Pose.scale
+  unfolding eval
+  scale_is d d_is = rw (d_is) refl
+
+  pub unit_is : (j : ℕ) (q l : Float) → q ≡ V (Pose.mixed j) → l ≡ V Pose.scale → mul binary32 q l ≡ V (Pose.unit j)
+  unfolding eval
+  unit_is j q l q_is l_is = rw (q_is, l_is) refl
+
+  pub local_is : (x u z r p0 p1 p2 : Float)
+      → x ≡ V (Pose.unit 0) → u ≡ V (Pose.unit 1) → z ≡ V (Pose.unit 2) → r ≡ V (Pose.unit 3)
+      → p0 ≡ V (Pose.third Pose.p 0) → p1 ≡ V (Pose.third Pose.p 1) → p2 ≡ V (Pose.third Pose.p 2)
+      → Is (rotated x u z r p0 p1 p2) (λ n. V (get_or Pose.local n Pose.0·0))
+  unfolding eval
+  local_is x u z r p0 p1 p2 x_is u_is z_is r_is e0 e1 e2 j below =
+      let all : rotated x u z r p0 p1 p2 ≡ map V Pose.local = rw (x_is, u_is, z_is, r_is, e0, e1, e2) refl in
+      rw (all) (each Pose.local j below)
+    where
+      each : (l : List Term) (j : ℕ) → j < length l → get_elem? (map V l) j ≡ some (V (get_or l j Pose.0·0))
+      each [] j h = absurd (omega h)
+      each (t ∷ l) zero h = refl
+      each (t ∷ l) (suc j) h = each l j (omega h)
+
+  -- The bone's variables are e and i. Its parent is `up`.
+  mod _ (e i : ℕ) (e_is : env.vars Pose.e ≡ e) (i_is : env.vars Pose.i ≡ i) where
+    parent_is : (up : ℕ) → env.wholes i ≡ up → count env (fetch 1 (term 1 Pose.i (lit 0)) (lit 0)) ≡ up
+    parent_is up up_is =
+        let index : 1 * env.vars Pose.i + 0 ≡ i = omega i_is in
+        let whole : env.wholes (1 * env.vars Pose.i + 0) ≡ up = ap env.wholes index ∙ up_is in
+        omega whole
+
+    pub root_at : (up n : ℕ) → env.wholes i ≡ up → 50 ≤ up → V (get_or Pose.local n Pose.0·0) ≡ V (Pose.world n)
+    unfolding eval
+    root_at up n up_is high =
+        let test : ltb (count env (fetch 1 (term 1 Pose.i (lit 0)) (lit 0))) 50 ≡ false =
+            rw (parent_is up up_is) (grind high) in
+        rw (test) refl
+
+    pub root_is : (up : ℕ) (m : List Float)
+        → env.wholes i ≡ up
+        → 50 ≤ up
+        → Is m (λ n. V (get_or Pose.local n Pose.0·0))
+        → Is m (λ n. V (Pose.world n))
+    root_is up m up_is high is j below = is j below ∙ ap some (root_at up j up_is high)
+
+    pub child_at : (up at n : ℕ)
+        → env.wholes i ≡ up
+        → up < 50
+        → at ≡ (e * 50 + up) * 16
+        → multiplied (λ j. y Pose.w (at + j)) (λ n. V (get_or Pose.local n Pose.0·0)) n ≡ V (Pose.world n)
+    unfolding eval
+    child_at up at n up_is low at_is =
+        let test : ltb (count env (fetch 1 (term 1 Pose.i (lit 0)) (lit 0))) 50 ≡ true =
+            rw (parent_is up up_is) (grind low) in
+        let index : 1 * env.vars Pose.i + 0 ≡ i = omega i_is in
+        let whole : env.wholes (1 * env.vars Pose.i + 0) ≡ up = ap env.wholes index ∙ up_is in
+        let place : (n : ℕ) → count env (term 800 Pose.e (Pose.above n)) ≡ at + n = λ n. omega (whole, e_is, at_is) in
+        rw (test, place (n % 4), place (4 + n % 4), place (8 + n % 4), place (12 + n % 4)) refl
+
+    pub child_is : (up at : ℕ) (m : List Float)
+        → env.wholes i ≡ up
+        → up < 50
+        → at ≡ (e * 50 + up) * 16
+        → Is m (multiplied (λ j. y Pose.w (at + j)) (λ n. V (get_or Pose.local n Pose.0·0)))
+        → Is m (λ n. V (Pose.world n))
+    child_is up at m up_is low at_is is j below = is j below ∙ ap some (child_at up at j up_is low at_is)
+
+    pub own_is : (at : ℕ) → at ≡ (e * 50 + i) * 16 → (j : ℕ) → count env (term 800 Pose.e (Pose.own j)) ≡ at + j
+    own_is at at_is j = omega (e_is, i_is, at_is)
+
+    pub skinned_at : (at down n : ℕ)
+        → at ≡ (e * 50 + i) * 16
+        → down ≡ i * 16
+        → multiplied (λ j. y Pose.w (at + j)) (λ j. y Pose.inv (down + j)) n ≡ V (Pose.skinned n)
+    unfolding eval
+    skinned_at at down n at_is down_is =
+        let place = own_is at at_is in
+        let inverse : (n : ℕ) → count env (Pose.own n) ≡ down + n = λ n. omega (i_is, down_is) in
+        let c = n / 4 * 4 in
+        rw (place (n % 4), place (4 + n % 4), place (8 + n % 4), place (12 + n % 4), inverse c, inverse (c + 1),
+            inverse (c + 2), inverse (c + 3))
+          refl
+
+    pub skinned_is : (at down : ℕ) (m : List Float)
+        → at ≡ (e * 50 + i) * 16
+        → down ≡ i * 16
+        → Is m (multiplied (λ j. y Pose.w (at + j)) (λ j. y Pose.inv (down + j)))
+        → Is m (λ n. V (Pose.skinned n))
+    skinned_is at down m at_is down_is is j below = is j below ∙ ap some (skinned_at at down j at_is down_is)
+
+    -- The numbers that the bone reads.
+    pub quarter_is : (x j at : ℕ) (v : Float) → at ≡ i * 4 + j → v ≡ y x at → v ≡ V (Pose.quarter x j)
+    unfolding eval
+    quarter_is x j at v at_is v_is =
+        let index : at ≡ 4 * env.vars Pose.i + j = omega (at_is, i_is) in v_is ∙ ap (y x) index
+
+    pub third_is : (x j at : ℕ) (v : Float) → at ≡ i * 3 + j → v ≡ y x at → v ≡ V (Pose.third x j)
+    unfolding eval
+    third_is x j at v at_is v_is =
+        let index : at ≡ 3 * env.vars Pose.i + j = omega (at_is, i_is) in v_is ∙ ap (y x) index
+
+  pub share_is : (e : ℕ) (t number k : Float)
+      → env.vars Pose.e ≡ e
+      → env.reals Pose.t ≡ t
+      → number ≡ canonicalize (of_int binary32 (pos e))
+      → k ≡ rem binary32 (add binary32 t (mul binary32 number (value 0x3d8f5c29))) 1·0
+      → k ≡ V Pose.k
+  unfolding eval
+  share_is e t number k e_is t_is number_is k_is =
+      let whole : 1 * env.vars Pose.e + 0 ≡ e = omega e_is in
+      let product : mul binary32 number (value 0x3d8f5c29) ≡ mul binary32 (of_int binary32 (pos e)) (value 0x3d8f5c29) =
+          ap (λ n. mul binary32 n (value 0x3d8f5c29)) number_is
+          ∙ one_nan (of_int binary32 (pos e)) (value 0x3d8f5c29) in
+      k_is ∙ rw (product, t_is, whole) refl
+
+-- ---- From one turn to the next
+
+pub same_arrays : {a b p inv w out : List Float} {y y' : Arrays}
+    → y ≡ y'
+    → Held a b p inv w out y
+    → Held a b p inv w out y'
+same_arrays same held = subst (Held _ _ _ _ _ _) same held
+
+mod _ (env : Env) (x : Arrays) where
+  pub bone_done : (e solve i i' : ℕ) → i' ≡ i + 1 → means (in_bone env e solve i) Pose.posed (posed env x e solve i) ≡ posed env x e solve i'
+  unfolding turns
+  bone_done e solve i i' next = let it : i' ≡ suc i = omega next in rw (it) refl
+
+  pub skin_done : (e solves i i' : ℕ) → i' ≡ i + 1 → means (in_skin env e i) Pose.covered (covered env x e solves i) ≡ covered env x e solves i'
+  unfolding turns
+  skin_done e solves i i' next = let it : i' ≡ suc i = omega next in rw (it) refl
+
+  pub solve_done : (e solve solve' i : ℕ) → solve' ≡ solve + 1 → i ≡ 50 → posed env x e solve i ≡ solved env x e solve'
+  unfolding turns means
+  solve_done e solve solve' i next all = let it : solve' ≡ suc solve = omega next in rw (it, all) refl
+
+  pub body_done : (e e' solves i : ℕ) → env.vars Pose.solves ≡ solves → e' ≡ e + 1 → i ≡ 50 → covered env x e solves i ≡ bodies env x e'
+  unfolding turns means
+  body_done e e' solves i solves_is next all =
+      let it : e' ≡ suc e = omega next in
+      let times : 1 * env.vars Pose.solves + 0 ≡ solves = omega solves_is in rw (it, all, times) refl
+
+  pub all_done : (e : ℕ) → e ≡ 14 → bodies env x e ≡ means env Pose.plan x
+  unfolding means
+  all_done e all = rw (all) refl

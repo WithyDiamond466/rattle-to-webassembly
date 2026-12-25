@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>PROGRAM</title>
+<style>
+  body { margin: 1em; font: 16px monospace }
+  div { white-space: pre-wrap }
+  .error { color: #c00 }
+</style>
+<body><script type="module">
+  const show = (text, file) => {
+    const line = document.createElement("div");
+    line.textContent = text || " ";
+    if (file === 2) line.className = "error";
+    document.body.append(line);
+  };
+  const it = await program({}, show);
+  try {
+    it.exports.main();
+    it.flush();
+  } catch (error) {
+    it.flush();
+    show(it.message() || String(error), 2);
+  }
+</script>

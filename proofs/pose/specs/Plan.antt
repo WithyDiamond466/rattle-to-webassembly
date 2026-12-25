@@ -1,0 +1,133 @@
+-- What a function over arrays of floats does, as data that the checker can compare with code. `plain::frame` promises to
+-- do what its plan says (`Pose`), and the checker finds the same plan in the module. So nobody has to believe a plan: a
+-- wrong one would be refused on one side or on the other.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from RattleIeee.Arithmetic use add, div, mul, rem, sqrt, sub, to_whole, toward_zero
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary32, canonicalize, neg
+from RattleIntegers.Integer use pos
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+-- What the variables and the array of whole numbers hold. `reals` has the arguments that are floats.
+pub record Env : Type 0 where
+  pub vars : ℕ → ℕ
+  pub wholes : ℕ → ℕ
+  pub reals : ℕ → Float
+
+-- The float at each index of each array, where all NaNs are one. An array goes by the variable that has its address.
+abbrev pub Arrays : Type 0
+Arrays = ℕ → ℕ → Float
+
+-- ---- Whole numbers
+
+-- `term c x n` is c times the variable x, plus n. `fetch c i n` is c times the whole number at index i, plus n.
+pub data Num : Type 0 where
+  lit : ℕ → Num
+  term : ℕ → ℕ → Num → Num
+  fetch : ℕ → Num → Num → Num
+
+abbrev pub count : Env → Num → ℕ
+count env (lit n) = n
+count env (term c x n) = c * env.vars x + count env n
+count env (fetch c i n) = c * env.wholes (count env i) + count env n
+
+-- ---- Floats
+
+pub data One : Type 0 where
+  negate root whole : One
+
+pub data Two : Type 0 where
+  plus minus product quotient remainder : Two
+
+-- `given x` is the argument x, and `bits b` the constant that b spells. The last two choose by a comparison.
+pub data Term : Type 0 where
+  read : ℕ → Num → Term
+  given bits : ℕ → Term
+  from_num : Num → Term
+  one : One → Term → Term
+  two : Two → Term → Term → Term
+  if_less : Num → Num → Term → Term → Term
+  if_below : Term → Term → Term → Term → Term
+
+-- The float that bits spell, where all NaNs are one.
+abbrev pub value : ℕ → Float
+value b = canonicalize (of_bits binary32 b)
+
+abbrev pub apply_one : One → Float → Float
+apply_one negate x = canonicalize (neg x)
+apply_one root x = sqrt binary32 x
+apply_one whole x = to_whole toward_zero binary32 x
+
+abbrev pub apply_two : Two → Float → Float → Float
+apply_two plus = add binary32
+apply_two minus = sub binary32
+apply_two product = mul binary32
+apply_two quotient = div binary32
+apply_two remainder = rem binary32
+
+unfoldable pub eval : Env → Arrays → Term → Float
+eval env a (read x i) = a x (count env i)
+eval env a (given x) = env.reals x
+eval env a (bits b) = value b
+eval env a (from_num n) = of_int binary32 (pos (count env n))
+eval env a (one op t) = apply_one op (eval env a t)
+eval env a (two op t u) = apply_two op (eval env a t) (eval env a u)
+eval env a (if_less m n t u) = cond (ltb (count env m) (count env n)) (eval env a t) (eval env a u)
+eval env a (if_below x y t u) = cond (lt (eval env a x) (eval env a y)) (eval env a t) (eval env a u)
+
+-- ---- Plans
+
+pub record Write : Type 0 where
+  pub array : ℕ
+  pub index : Num
+  pub term : Term
+
+-- `each x n body rest` does the body for x = 0 to n - 1. `writes` works out all its floats before it stores the first.
+pub data Plan : Type 0 where
+  done : Plan
+  each : ℕ → Num → Plan → Plan → Plan
+  writes : List Write → Plan → Plan
+
+abbrev pub bind : ℕ → ℕ → Env → Env
+bind x n env = record env { vars = λ y. cond (eqb y x) n (env.vars y) }
+
+abbrev pub update : ℕ → ℕ → Float → Arrays → Arrays
+update x i v a = λ y j. cond (eqb y x && eqb j i) v (a y j)
+
+unfoldable pub write_all : Env → (old : Arrays) → List Write → Arrays → Arrays
+write_all env old [] a = a
+write_all env old (w ∷ ws) a =
+    write_all env old ws (update w.array (count env w.index) (eval env old w.term) a)
+
+-- `turns n f a` is f (n - 1) (... (f 1 (f 0 a))).
+unfoldable pub turns {ℓ} : {A : Type ℓ} → ℕ → (ℕ → A → A) → A → A
+turns zero f a = a
+turns (suc n) f a = f n (turns n f a)
+
+unfoldable pub means : Env → Plan → Arrays → Arrays
+means env done a = a
+means env (each x n body rest) a =
+    means env rest (turns (count env n) (λ i. means (bind x i env) body) a)
+means env (writes ws rest) a = means env rest (write_all env a ws a)
+
+-- ---- A function
+
+-- The variables with an array's address and length, the fewest elements that will do, and whether it is written.
+pub record Array : Type 0 where
+  pub address : ℕ
+  pub length : ℕ
+  pub least : ℕ
+  pub written : Bool
+
+-- Its arguments are the first variables, and `takes` has their types as WebAssembly writes them. It gives 0 at
+-- once if an array is too short, and else 1 after the plan, as an i32. `wholes` is the address's variable of the one array of whole numbers.
+pub record Job : Type 0 where
+  pub takes : List ℕ
+  pub arrays : List Array
+  pub wholes : ℕ
+  pub plan : Plan

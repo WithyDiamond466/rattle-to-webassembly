@@ -1,0 +1,712 @@
+//! A function's values, as a graph in which equal values are one node, and the statements around them.
+//!
+//! A node is made in the region where its operands are. One that can't trap or read memory moves out
+//! of the loops that it doesn't depend on.
+
+use crate::ValType;
+use std::collections::HashMap;
+
+pub(crate) type NodeId = u32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Kind {
+    /// The bits are in `low` and `high`.
+    Const,
+    /// A slot at one version. A slot is a wasm local that can change.
+    Read,
+    /// An instruction on the arguments, with an immediate if its opcode has one.
+    Op,
+    /// A load at `low` bytes after its argument. `high` is the alignment's logarithm.
+    Load,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Node {
+    pub(crate) kind: Kind,
+    pub(crate) ty: ValType,
+    /// The opcode, with its prefix above the low 16 bits, or the slot.
+    pub(crate) op: u32,
+    pub(crate) count: u32,
+    pub(crate) args: [NodeId; 3],
+    pub(crate) low: u64,
+    pub(crate) high: u64,
+    /// Of the slot, or of memory.
+    pub(crate) version: u32,
+}
+
+/// What a call goes to.
+#[derive(Clone, Copy)]
+pub(crate) enum Callee {
+    /// A function, by its index in the module.
+    Direct(u32),
+    /// One of this type, at a position in the table of functions.
+    Indirect(u32, NodeId),
+    /// `memory.grow`, which is no function but does as much to memory.
+    Grow,
+}
+
+#[derive(Drop)]
+pub(crate) enum Stmt {
+    /// Where a node belongs. It is computed there, or later if nothing changes it.
+    Let(NodeId),
+    /// Sets the slots at once.
+    Set(Vec<(u32, NodeId)>),
+    Store { op: u32, align: u32, offset: u32, address: NodeId, value: NodeId },
+    Call { callee: Callee, operands: Vec<NodeId>, results: Vec<u32> },
+    /// `memory.copy` or `memory.fill`.
+    Bulk(u32, [NodeId; 3]),
+    If(NodeId, Region, Region),
+    Block(u32, Region),
+    Loop(u32, Region),
+    Exit(u32),
+    Return(Vec<NodeId>),
+    Unreachable,
+}
+
+#[derive(Drop)]
+pub(crate) struct Region {
+    pub(crate) stmts: Vec<Stmt>,
+    /// The slots that it sets, and whether it writes memory.
+    pub(crate) sets: Vec<u32>,
+    pub(crate) writes: bool,
+}
+
+#[derive(Drop)]
+struct Open {
+    stmts: Vec<Stmt>,
+    is_loop: bool,
+    added: Vec<Node>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Slot {
+    version: u32,
+    /// Its value, if that is known, and the region that set this version.
+    known: Option<NodeId>,
+    home: u32,
+}
+
+/// What the generator may do to make code faster. Each can be turned off, to measure it.
+#[derive(Clone, Copy)]
+pub struct Options {
+    /// Gives equal values one node.
+    pub shares: bool,
+    /// Moves values out of loops.
+    pub hoists: bool,
+    /// Computes addresses in 32 bits, with constant offsets in the instructions.
+    pub narrows: bool,
+    /// Leaves a value that is used once on wasm's stack.
+    pub stacks: bool,
+    /// Turns a branch that only picks a value into a `select`.
+    pub selects: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct Graph {
+    pub(crate) nodes: Vec<Node>,
+    /// The region that each node is made in, counted from the outside.
+    homes: Vec<u32>,
+    table: HashMap<Node, NodeId>,
+    regions: Vec<Open>,
+    slots: Vec<Slot>,
+    pub(crate) slot_types: Vec<ValType>,
+    memory: u32,
+    last_version: u32,
+    /// What the last stores left in memory, as long as `memory` is still `stored_at`.
+    stored: Vec<Stored>,
+    stored_at: u32,
+    pub(crate) options: Options,
+}
+
+/// A value that lies in memory: a load by `op` at `offset` from `base` gives it.
+#[derive(Drop)]
+struct Stored {
+    op: u32,
+    base: NodeId,
+    offset: u32,
+    size: u32,
+    value: NodeId,
+}
+
+/// How many stores are remembered.
+const STORED: usize = 32;
+
+/// Every object is at or above this address, so an access can add less than this to its address in
+/// the instruction: the sum can't be below it, so the part that is left isn't negative.
+pub(crate) const LOWEST: u32 = 1024;
+
+pub(crate) const WRAP: u32 = 0xA7;
+const EXTEND_S: u32 = 0xAC;
+const EXTEND_U: u32 = 0xAD;
+const TERMS: usize = 8;
+
+/// A sum, modulo 2^32, of nodes times factors, and a constant.
+#[derive(Drop)]
+struct Sum {
+    terms: Vec<(NodeId, u32)>,
+    constant: u32,
+    is_large: bool,
+    steps: u32,
+}
+
+/// An address in 32 bits, less a constant.
+#[derive(Clone, Copy)]
+pub(crate) struct Address {
+    pub(crate) base: NodeId,
+    pub(crate) constant: u32,
+}
+
+impl Graph {
+    pub(crate) fn new(options: Options) -> Self {
+        let mut graph = Graph {
+            nodes: Vec::new(),
+            homes: Vec::new(),
+            table: HashMap::new(),
+            regions: Vec::new(),
+            slots: Vec::new(),
+            slot_types: Vec::new(),
+            memory: 0,
+            last_version: 0,
+            stored: Vec::new(),
+            stored_at: 0,
+            options,
+        };
+        graph.open(false);
+        graph
+    }
+
+    // Regions.
+
+    pub(crate) fn open(&mut self, is_loop: bool) {
+        self.regions.push(Open { stmts: Vec::new(), is_loop, added: Vec::new() });
+    }
+
+    pub(crate) fn close(&mut self) -> Vec<Stmt> {
+        let Some(open) = self.regions.pop() else {
+            return Vec::new();
+        };
+        for node in &open.added {
+            self.table.remove(node);
+        }
+        open.stmts
+    }
+
+    fn here(&self) -> usize {
+        self.regions.len() - 1
+    }
+
+    pub(crate) fn push(&mut self, stmt: Stmt) {
+        let here = self.here();
+        self.regions[here].stmts.push(stmt);
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.regions.len()
+    }
+
+    /// Moves a node here from a region that has ended.
+    pub(crate) fn adopt(&mut self, id: NodeId) {
+        self.homes[id as usize] = self.here() as u32;
+        self.push(Stmt::Let(id));
+    }
+
+    /// Whether it can be computed where it isn't needed.
+    pub(crate) fn is_harmless(&self, id: NodeId) -> bool {
+        let node = &self.nodes[id as usize];
+        node.kind != Kind::Load && !(node.kind == Kind::Op && can_trap(node.op))
+    }
+
+    // Slots and memory.
+
+    /// What is known of the slots and of memory, to go back to for another way through the code.
+    pub(crate) fn state(&self) -> (Vec<Slot>, u32) {
+        (self.slots.clone(), self.memory)
+    }
+
+    pub(crate) fn restore(&mut self, state: &(Vec<Slot>, u32)) {
+        for (index, slot) in state.0.iter().enumerate() {
+            self.slots[index] = *slot;
+        }
+        self.memory = state.1;
+    }
+
+    pub(crate) fn slot(&mut self, ty: ValType) -> u32 {
+        self.slot_types.push(ty);
+        self.slots.push(Slot { version: 0, known: None, home: 0 });
+        self.slots.len() as u32 - 1
+    }
+
+    pub(crate) fn read(&mut self, slot: u32) -> NodeId {
+        let it = &self.slots[slot as usize];
+        if let Some(node) = it.known {
+            return node;
+        }
+        let (version, home) = (it.version, it.home);
+        let node = Node {
+            kind: Kind::Read,
+            ty: self.slot_types[slot as usize],
+            op: slot,
+            count: 0,
+            args: [0; 3],
+            low: 0,
+            high: 0,
+            version,
+        };
+        self.intern(node, home as usize)
+    }
+
+    /// The slot's value is no longer known.
+    pub(crate) fn forget(&mut self, slot: u32) {
+        self.last_version += 1;
+        let home = self.here() as u32;
+        self.slots[slot as usize] = Slot { version: self.last_version, known: None, home };
+    }
+
+    pub(crate) fn set(&mut self, sets: Vec<(u32, NodeId)>) {
+        for (slot, node) in &sets {
+            self.forget(*slot);
+            if self.options.shares {
+                self.slots[*slot as usize].known = Some(*node);
+            }
+        }
+        self.push(Stmt::Set(sets));
+    }
+
+    pub(crate) fn wrote(&mut self) {
+        self.last_version += 1;
+        self.memory = self.last_version;
+    }
+
+    /// After a region, or at the top of a loop.
+    pub(crate) fn merge(&mut self, sets: &[u32], writes: bool) {
+        for slot in sets {
+            self.forget(*slot);
+        }
+        if writes {
+            self.wrote();
+        }
+    }
+
+    // Nodes.
+
+    pub(crate) fn node(&self, id: NodeId) -> Node {
+        self.nodes[id as usize]
+    }
+
+    pub(crate) fn ty(&self, id: NodeId) -> ValType {
+        self.nodes[id as usize].ty
+    }
+
+    fn intern(&mut self, node: Node, home: usize) -> NodeId {
+        if self.options.shares || node.kind == Kind::Const || node.kind == Kind::Read {
+            if let Some(id) = self.table.get(&node) {
+                return *id;
+            }
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(node);
+        self.homes.push(home as u32);
+        self.table.insert(node, id);
+        if node.kind != Kind::Const {
+            self.regions[home].added.push(node);
+            self.regions[home].stmts.push(Stmt::Let(id));
+        }
+        id
+    }
+
+    pub(crate) fn constant(&mut self, ty: ValType, low: u64, high: u64) -> NodeId {
+        let node = Node {
+            kind: Kind::Const,
+            ty,
+            op: 0,
+            count: 0,
+            args: [0; 3],
+            low,
+            high,
+            version: 0,
+        };
+        self.intern(node, 0)
+    }
+
+    pub(crate) fn i32(&mut self, value: i32) -> NodeId {
+        self.constant(ValType::I32, value as u32 as u64, 0)
+    }
+
+    pub(crate) fn i64(&mut self, value: i64) -> NodeId {
+        self.constant(ValType::I64, value as u64, 0)
+    }
+
+    /// The bits of a constant of an integer type.
+    pub(crate) fn known(&self, id: NodeId) -> Option<u64> {
+        let node = &self.nodes[id as usize];
+        if node.kind == Kind::Const && (node.ty == ValType::I32 || node.ty == ValType::I64) {
+            return Some(node.low);
+        }
+        None
+    }
+
+    /// Outside every loop that doesn't make one of the arguments.
+    fn home_of(&self, args: &[NodeId]) -> usize {
+        let here = self.here();
+        if !self.options.hoists {
+            return here;
+        }
+        let mut home = 0;
+        for arg in args {
+            home = home.max(self.homes[*arg as usize] as usize);
+        }
+        for index in home + 1..here + 1 {
+            if self.regions[index].is_loop {
+                return index - 1;
+            }
+        }
+        here
+    }
+
+    pub(crate) fn op_with(
+        &mut self,
+        op: u32,
+        ty: ValType,
+        args: &[NodeId],
+        low: u64,
+        high: u64,
+    ) -> NodeId {
+        let mut own = [0; 3];
+        for (index, arg) in args.iter().enumerate() {
+            own[index] = *arg;
+        }
+        let node = Node {
+            kind: Kind::Op,
+            ty,
+            op,
+            count: args.len() as u32,
+            args: own,
+            low,
+            high,
+            version: 0,
+        };
+        let home = if can_trap(op) { self.here() } else { self.home_of(args) };
+        self.intern(node, home)
+    }
+
+    pub(crate) fn op1(&mut self, op: u32, ty: ValType, a: NodeId) -> NodeId {
+        if let Some(bits) = self.known(a) {
+            match op {
+                WRAP => return self.i32(bits as i32),
+                EXTEND_S => return self.i64(bits as u32 as i32 as i64),
+                EXTEND_U => return self.i64(bits as u32 as i64),
+                0x45 => return self.i32((bits == 0) as i32),
+                _ => {}
+            }
+        }
+        let inner = self.node(a);
+        // A number that was made wider is its own low half.
+        if op == WRAP && inner.kind == Kind::Op && (inner.op == EXTEND_S || inner.op == EXTEND_U) {
+            return inner.args[0];
+        }
+        self.op_with(op, ty, &[a], 0, 0)
+    }
+
+    pub(crate) fn op2(&mut self, op: u32, ty: ValType, a: NodeId, b: NodeId) -> NodeId {
+        match self.simplified(op, a, b) {
+            Some(node) => node,
+            None => self.op_with(op, ty, &[a, b], 0, 0),
+        }
+    }
+
+    pub(crate) fn op3(&mut self, op: u32, ty: ValType, a: NodeId, b: NodeId, c: NodeId) -> NodeId {
+        self.op_with(op, ty, &[a, b, c], 0, 0)
+    }
+
+    fn simplified(&mut self, op: u32, a: NodeId, b: NodeId) -> Option<NodeId> {
+        let y = self.known(b)?;
+        let is_wide = self.ty(b) == ValType::I64;
+        if let Some(x) = self.known(a) {
+            if is_wide {
+                let value = match op {
+                    0x7C => x.wrapping_add(y),
+                    0x7D => x.wrapping_sub(y),
+                    0x7E => x.wrapping_mul(y),
+                    0x83 => x & y,
+                    0x84 => x | y,
+                    0x85 => x ^ y,
+                    0x86 => x.wrapping_shl(y as u32 & 63),
+                    0x88 => x.wrapping_shr(y as u32 & 63),
+                    0x51 => return Some(self.i32((x == y) as i32)),
+                    0x52 => return Some(self.i32((x != y) as i32)),
+                    0x53 => return Some(self.i32(((x as i64) < y as i64) as i32)),
+                    0x54 => return Some(self.i32((x < y) as i32)),
+                    _ => return None,
+                };
+                return Some(self.i64(value as i64));
+            }
+            let (x, y) = (x as u32, y as u32);
+            let value = match op {
+                0x6A => x.wrapping_add(y),
+                0x6B => x.wrapping_sub(y),
+                0x6C => x.wrapping_mul(y),
+                0x71 => x & y,
+                0x72 => x | y,
+                0x73 => x ^ y,
+                0x74 => x.wrapping_shl(y & 31),
+                0x76 => x.wrapping_shr(y & 31),
+                0x46 => (x == y) as u32,
+                0x47 => (x != y) as u32,
+                0x48 => ((x as i32) < y as i32) as u32,
+                0x49 => (x < y) as u32,
+                _ => return None,
+            };
+            return Some(self.i32(value as i32));
+        }
+        match op {
+            0x6A | 0x6B | 0x7C | 0x7D | 0x72 | 0x84 | 0x73 | 0x85 | 0x74 | 0x86 | 0x75 | 0x87
+            | 0x76 | 0x88
+                if y == 0 =>
+            {
+                return Some(a);
+            }
+            0x6C | 0x7E if y == 1 => return Some(a),
+            _ => {}
+        }
+        let inner = self.node(a);
+        // Which of two values a choice gave: that is what it was chosen by.
+        if let 0x46 | 0x47 | 0x51 | 0x52 = op
+            && inner.kind == Kind::Op
+            && inner.op == 0x1B
+            && (self.known(inner.args[0]).is_some() || self.known(inner.args[1]).is_some())
+        {
+            let yes = self.op2(op, ValType::I32, inner.args[0], b);
+            let no = self.op2(op, ValType::I32, inner.args[1], b);
+            return Some(self.either_test(yes, no, inner.args[2]));
+        }
+        // The same mask again changes nothing.
+        if (op == 0x71 || op == 0x83)
+            && inner.kind == Kind::Op
+            && inner.op == op
+            && self.known(inner.args[1]) == Some(y)
+        {
+            return Some(a);
+        }
+        None
+    }
+
+    /// `yes` or `no`, where all three are 0 or 1.
+    fn either_test(&mut self, yes: NodeId, no: NodeId, test: NodeId) -> NodeId {
+        let not = self.op1(0x45, ValType::I32, test);
+        match (self.known(yes), self.known(no)) {
+            (Some(yes), Some(no)) if yes == no => self.i32(yes as i32),
+            (Some(1), Some(0)) => test,
+            (Some(0), Some(1)) => not,
+            (Some(1), _) => self.op2(0x72, ValType::I32, no, test),
+            (Some(0), _) => self.op2(0x71, ValType::I32, no, not),
+            (_, Some(1)) => self.op2(0x72, ValType::I32, yes, not),
+            (_, Some(0)) => self.op2(0x71, ValType::I32, yes, test),
+            _ => self.select(yes, no, test),
+        }
+    }
+
+    /// Whether a value can only be 0 or 1: a comparison, or several put together.
+    fn is_test(&self, id: NodeId) -> bool {
+        let node = self.node(id);
+        node.kind == Kind::Op
+            && match node.op {
+                0x45..=0x66 => true,
+                0x71 | 0x72 => node.args[..2].iter().all(|&arg| self.is_test(arg)),
+                _ => false,
+            }
+    }
+
+    pub(crate) fn select(&mut self, a: NodeId, b: NodeId, test: NodeId) -> NodeId {
+        if a == b {
+            return a;
+        }
+        match self.known(test) {
+            Some(0) => b,
+            Some(_) => a,
+            None => {
+                let ty = self.ty(a);
+                if ty == ValType::I32 && self.is_test(test) {
+                    match (self.known(a), self.known(b)) {
+                        (Some(1), Some(0)) => return test,
+                        (Some(0), Some(1)) => return self.op1(0x45, ty, test),
+                        _ => {}
+                    }
+                }
+                self.op_with(0x1B, ty, &[a, b, test], 0, 0)
+            }
+        }
+    }
+
+    // Addresses.
+
+    fn sum(&self, id: NodeId, factor: u32, sum: &mut Sum) {
+        let node = self.node(id);
+        sum.steps += 1;
+        if sum.steps > 64 {
+            sum.is_large = true;
+            return;
+        }
+        if let Some(bits) = self.known(id) {
+            sum.constant = sum.constant.wrapping_add((bits as u32).wrapping_mul(factor));
+            return;
+        }
+        if node.kind == Kind::Op && sum.terms.len() < TERMS {
+            let right = if node.count == 2 { self.known(node.args[1]) } else { None };
+            match node.op {
+                0x6A | 0x7C => {
+                    self.sum(node.args[0], factor, sum);
+                    self.sum(node.args[1], factor, sum);
+                    return;
+                }
+                0x6B | 0x7D => {
+                    self.sum(node.args[0], factor, sum);
+                    self.sum(node.args[1], 0u32.wrapping_sub(factor), sum);
+                    return;
+                }
+                0x6C | 0x7E if let Some(by) = right => {
+                    self.sum(node.args[0], factor.wrapping_mul(by as u32), sum);
+                    return;
+                }
+                WRAP | EXTEND_S | EXTEND_U => {
+                    self.sum(node.args[0], factor, sum);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        for term in sum.terms.iter_mut() {
+            if term.0 == id {
+                term.1 = term.1.wrapping_add(factor);
+                return;
+            }
+        }
+        sum.terms.push((id, factor));
+    }
+
+    /// The low half of a 64-bit address. A memory of 32 bits has nothing at an address whose high
+    /// half isn't zero, so there is no right program for which this differs.
+    pub(crate) fn address(&mut self, pointer: NodeId) -> Address {
+        let mut sum = Sum { terms: Vec::new(), constant: 0, is_large: false, steps: 0 };
+        self.sum(pointer, 1, &mut sum);
+        if !self.options.narrows || sum.is_large {
+            let base = self.op1(WRAP, ValType::I32, pointer);
+            return Address { base, constant: 0 };
+        }
+        // What is made furthest out goes first, so that its sum can stay there.
+        let mut terms = Vec::new();
+        while !sum.terms.is_empty() {
+            let mut first = 0;
+            for index in 1..sum.terms.len() {
+                let (here, best) = (sum.terms[index].0, sum.terms[first].0);
+                if self.homes[here as usize] < self.homes[best as usize] {
+                    first = index;
+                }
+            }
+            terms.push(sum.terms.remove(first));
+        }
+        let mut base: Option<NodeId> = None;
+        for (node, factor) in terms {
+            if factor == 0 {
+                continue;
+            }
+            let mut term = node;
+            if self.ty(node) == ValType::I64 {
+                term = self.op1(WRAP, ValType::I32, node);
+            }
+            if factor.is_power_of_two() {
+                let by = self.i32(factor.trailing_zeros() as i32);
+                term = self.op2(0x74, ValType::I32, term, by);
+            } else {
+                let by = self.i32(factor as i32);
+                term = self.op2(0x6C, ValType::I32, term, by);
+            }
+            base = match base {
+                Some(before) => Some(self.op2(0x6A, ValType::I32, before, term)),
+                None => Some(term),
+            };
+        }
+        let base = match base {
+            Some(base) => base,
+            None => self.i32(0),
+        };
+        Address { base, constant: sum.constant }
+    }
+
+    /// An address for an instruction, and the offset to put in that.
+    pub(crate) fn split(&mut self, address: Address, further: u32) -> (NodeId, u32) {
+        let constant = address.constant.wrapping_add(further);
+        let low = constant & (LOWEST - 1);
+        let rest = self.i32((constant - low) as i32);
+        (self.op2(0x6A, ValType::I32, address.base, rest), low)
+    }
+
+    pub(crate) fn load(&mut self, op: u32, align: u32, ty: ValType, address: Address, further: u32) -> NodeId {
+        let (base, offset) = self.split(address, further);
+        if self.stored_at == self.memory {
+            for stored in &self.stored {
+                if (stored.op, stored.base, stored.offset) == (op, base, offset) {
+                    return stored.value;
+                }
+            }
+        }
+        self.load_at(op, align, ty, base, offset)
+    }
+
+    pub(crate) fn load_at(&mut self, op: u32, align: u32, ty: ValType, base: NodeId, offset: u32) -> NodeId {
+        let node = Node {
+            kind: Kind::Load,
+            ty,
+            op,
+            count: 1,
+            args: [base, 0, 0],
+            low: offset as u64,
+            high: align as u64,
+            version: self.memory,
+        };
+        let here = self.here();
+        self.intern(node, here)
+    }
+
+    pub(crate) fn store(&mut self, op: u32, align: u32, address: Address, further: u32, value: NodeId) {
+        let (address, offset) = self.split(address, further);
+        self.push(Stmt::Store { op, align, offset, address, value });
+        if self.stored_at != self.memory {
+            self.stored.clear();
+        }
+        self.wrote();
+        self.stored_at = self.memory;
+        // What a load of the same place would give, until something else may have written there.
+        let (load, size) = match op {
+            0x36 => (0x28, 4),
+            0x37 => (0x29, 8),
+            0x38 => (0x2A, 4),
+            0x39 => (0x2B, 8),
+            0x3A => (0, 1),
+            0x3B => (0, 2),
+            _ => {
+                self.stored.clear();
+                return;
+            }
+        };
+        self.stored.retain(|stored| {
+            stored.base == address && (stored.offset + stored.size <= offset || offset + size <= stored.offset)
+        });
+        if load != 0 && self.stored.len() < STORED {
+            self.stored.push(Stored { op: load, base: address, offset, size, value });
+        }
+    }
+
+    /// Whether the node is a load of what memory holds now.
+    pub(crate) fn is_fresh_load(&self, id: NodeId) -> bool {
+        let node = &self.nodes[id as usize];
+        node.kind == Kind::Load && node.version == self.memory
+    }
+}
+
+/// Division, and the casts from floats that don't clamp.
+pub(crate) fn can_trap(op: u32) -> bool {
+    match op {
+        0x6D..=0x70 | 0x7F..=0x82 | 0xA8..=0xAB | 0xAE..=0xB1 => true,
+        _ => false,
+    }
+}

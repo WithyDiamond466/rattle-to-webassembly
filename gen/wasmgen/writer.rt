@@ -1,0 +1,77 @@
+//! The binary format's bytes and numbers. Proved: scripts/writer-proved.sh checks these contracts, which use proofs/writer/specs.
+
+#[derive(Drop)]
+pub(crate) struct Writer {
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl Writer {
+    #[total]
+    pub(crate) fn new() -> Self
+        ensures { result.bytes ≡ [] }
+    {
+        Writer { bytes: Vec::new() }
+    }
+
+    #[total]
+    pub(crate) fn byte(&mut self, byte: u8)
+        ensures { self.new.bytes ≡ self.old.bytes ++ [ byte ] }
+    {
+        self.bytes.push(byte);
+    }
+
+    /// LEB128.
+    #[total]
+    pub(crate) fn unsigned(&mut self, mut number: u64)
+        ensures number { specs.Writes specs.unsigned number self.old.bytes self.new.bytes }
+        ensures size { specs.IsShort number self.old.bytes self.new.bytes }
+    {
+        while number >= 0x80 {
+            self.byte((number & 0x7F) as u8 | 0x80);
+            number >>= 7;
+        }
+        self.byte(number as u8);
+    }
+
+    /// Signed LEB128.
+    #[total]
+    pub(crate) fn signed(&mut self, mut number: i64)
+        ensures number { specs.Writes specs.signed number self.old.bytes self.new.bytes }
+        ensures size { specs.IsShortSigned number self.old.bytes self.new.bytes }
+    {
+        'digits: loop {
+            let next = number >> 7;
+            let low = (number - next * 128) as u8;
+            if (next == 0 && low < 64) || (next == -1 && low >= 64) {
+                self.byte(low);
+                return;
+            }
+            self.byte(low | 0x80);
+            number = next;
+        }
+    }
+
+    #[total]
+    pub(crate) fn raw(&mut self, bytes: &[u8])
+        ensures { self.new.bytes ≡ self.old.bytes ++ bytes.now }
+    {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// The bytes after their length.
+    #[total]
+    pub(crate) fn sized(&mut self, bytes: &[u8])
+        ensures { specs.Writes specs.sized bytes.now self.old.bytes self.new.bytes }
+    {
+        self.unsigned(bytes.len() as u64);
+        self.raw(bytes);
+    }
+
+    #[total]
+    pub(crate) fn section(&mut self, id: u8, bytes: &[u8])
+        ensures { specs.Writes specs.section (id , bytes.now) self.old.bytes self.new.bytes }
+    {
+        self.byte(id);
+        self.sized(bytes);
+    }
+}

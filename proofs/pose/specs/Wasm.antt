@@ -1,0 +1,275 @@
+-- What WebAssembly code does, from the standard's version 2.0: the instructions that the pose modules use, and no
+-- others. This file and `Decode` have to be read and believed. Nothing here is proved, and `docs/ONE-MODULE.md` says why
+-- each choice is the standard's.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleIeee.Arithmetic use add, div, mul, sqrt, sub, to_whole, toward_zero
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary32, is_nan
+from RattleIntegers.Integer use pos
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+
+-- ---- Code
+
+pub data Unary : Type 0 where
+  i32_eqz i32_wrap_i64 i64_extend_i32_u f32_neg f32_trunc f32_sqrt f32_convert_i32_u reinterpret : Unary
+  f32x4_splat : Unary
+  f32x4_extract_lane : ℕ → Unary
+
+pub data Binary : Type 0 where
+  i32_lt_u i64_lt_u i32_add i32_sub i32_mul i32_shl i32_and i64_add : Binary
+  f32_lt f32_add f32_sub f32_mul f32_div f32_copysign : Binary
+  f32x4_add f32x4_mul : Binary
+
+-- Each instruction with those that follow it, up to its block's `end`. No block here takes or gives values.
+pub data Code : Type 0 where
+  end : Code
+  unreachable return : Code → Code
+  br br_if : ℕ → Code → Code
+  block loop : Code → Code → Code
+  if_else : Code → Code → Code → Code
+  call : ℕ → Code → Code
+  local_get local_set local_tee global_get global_set : ℕ → Code → Code
+  -- A constant of any type, as its bits. The others take the offset. `load` and `store` move 4 bytes, and the last two 16.
+  const load store v128_load v128_store : ℕ → Code → Code
+  unary : Unary → Code → Code
+  binary : Binary → Code → Code
+
+-- `takes` and `gives` have the types of its arguments and results, as the format's bytes (0x7f is an i32, 0x7e an i64,
+-- 0x7d an f32 and 0x7b a v128). `locals` counts the other locals. Every function here gives one value.
+pub record Function : Type 0 where
+  pub takes : List ℕ
+  pub gives : List ℕ
+  pub locals : ℕ
+  pub body : Code
+
+-- ---- Values. A module is refused unless its types fit, so a value is only its bits: below 2^32, or 2^64 for an i64,
+-- or 2^128 for a v128.
+
+-- The value that 32 bits spell as a float.
+abbrev pub float : ℕ → Float
+float bits = of_bits binary32 bits
+
+-- Every pattern of a NaN, for the choices c = 0, 1, 2, ...
+abbrev pub some_nan : ℕ → ℕ
+some_nan c = c % 2 * 2 ^ 31 + 255 * 2 ^ 23 + suc (c / 2 % (2 ^ 23 - 1))
+
+-- The bits of an operation's result. The standard lets the engine choose a NaN's bits, from fewer than these.
+abbrev pub spelled : ℕ → Float → ℕ
+spelled choice x = cond (is_nan x) (some_nan choice) (to_bits binary32 x)
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+-- A v128 as four lanes of 32 bits. Lane 0 has the lowest bits, and so the lowest address in memory.
+abbrev pub lane : (k v : ℕ) → ℕ
+lane k v = v / 2 ^ (32 * k) % 2 ^ 32
+
+abbrev pub four : (a b c d : ℕ) → ℕ
+four a b c d = a + 2 ^ 32 * b + 2 ^ 64 * c + 2 ^ 96 * d
+
+-- An operation on each pair of lanes. The engine chooses each lane's NaN by itself, and since `spelled` looks at 24 bits
+-- of a choice, one number has all four.
+abbrev pub lanes : ℕ → (Float → Float → Float) → ℕ → ℕ → ℕ
+lanes choice f a b = four (one 0) (one 1) (one 2) (one 3)
+  where
+    one : ℕ → ℕ
+    one k = spelled (choice / 2 ^ (24 * k)) (f (float (lane k a)) (float (lane k b)))
+
+-- What an operation gives, for the engine's choice of NaN. A NaN keeps its bits in `neg` and `copysign`.
+unfoldable pub alone : Unary → ℕ → ℕ → ℕ
+alone i32_eqz _ a = bit (eqb a 0)
+alone i32_wrap_i64 _ a = a % 2 ^ 32
+alone i64_extend_i32_u _ a = a
+alone f32_neg _ a = (a + 2 ^ 31) % 2 ^ 32
+alone f32_trunc c a = spelled c (to_whole toward_zero binary32 (float a))
+alone f32_sqrt c a = spelled c (sqrt binary32 (float a))
+alone f32_convert_i32_u c a = spelled c (of_int binary32 (pos a))
+alone reinterpret _ a = a
+alone f32x4_splat _ a = four a a a a
+alone (f32x4_extract_lane k) _ a = lane k a
+
+unfoldable pub both : Binary → ℕ → ℕ → ℕ → ℕ
+both i32_lt_u _ a b = bit (ltb a b)
+both i64_lt_u _ a b = bit (ltb a b)
+both i32_add _ a b = (a + b) % 2 ^ 32
+both i32_sub _ a b = (a + (2 ^ 32 - b)) % 2 ^ 32
+both i32_mul _ a b = a * b % 2 ^ 32
+both i32_shl _ a b = a * 2 ^ (b % 32) % 2 ^ 32
+both i32_and _ a b = bit_and a b
+both i64_add _ a b = (a + b) % 2 ^ 64
+both f32_lt _ a b = bit (lt (float a) (float b))
+both f32_add c a b = spelled c (add binary32 (float a) (float b))
+both f32_sub c a b = spelled c (sub binary32 (float a) (float b))
+both f32_mul c a b = spelled c (mul binary32 (float a) (float b))
+both f32_div c a b = spelled c (div binary32 (float a) (float b))
+both f32_copysign _ a b = a % 2 ^ 31 + b / 2 ^ 31 * 2 ^ 31
+both f32x4_add c a b = lanes c (add binary32) a b
+both f32x4_mul c a b = lanes c (mul binary32) a b
+
+-- ---- Memory: the byte at each address, with the lowest first in a word
+
+abbrev pub Memory : Type 0
+Memory = ℕ → ℕ
+
+abbrev pub word : Memory → ℕ → ℕ
+word m a = m a + 2 ^ 8 * m (a + 1) + 2 ^ 16 * m (a + 2) + 2 ^ 24 * m (a + 3)
+
+abbrev pub put : Memory → ℕ → ℕ → Memory
+put m a w x = cond (leb a x && ltb x (a + 4)) (w / 256 ^ (x - a) % 256) (m x)
+
+abbrev pub words : Memory → ℕ → ℕ
+words m a = four (word m a) (word m (a + 4)) (word m (a + 8)) (word m (a + 12))
+
+abbrev pub put_words : Memory → ℕ → ℕ → Memory
+put_words m a w = put (put (put (put m a (lane 0 w)) (a + 4) (lane 1 w)) (a + 8) (lane 2 w)) (a + 12) (lane 3 w)
+
+-- ---- Running
+
+-- `stack` has the newest value first. `choices` has the engine's choices of NaN bits from here on.
+pub record State : Type 0 where
+  pub stack : List ℕ
+  pub locals : List ℕ
+  pub globals : List ℕ
+  pub memory : Memory
+  pub choices : ℕ → ℕ
+
+-- How code ends: at its `end`, by a jump to a block around it (0 is the nearest), or by a return. `stuck` is a trap, or
+-- code that no engine accepts. `more` says that the steps were too few.
+pub data Result : Type 0 where
+  more stuck : Result
+  falls returns : State → Result
+  jumps : ℕ → State → Result
+
+abbrev pub with_stack : List ℕ → State → State
+with_stack l s = record s { stack = l }
+
+abbrev pub push : ℕ → List ℕ → State → State
+push x l s = record s { stack = x ∷ l }
+
+-- One operation's result. It used up a choice, whether it needed one or not.
+abbrev pub chosen : ℕ → State → State
+chosen x s = record s { stack = x ∷ s.stack; choices = λ n. s.choices (suc n) }
+
+-- A block ended: what is outside gets its own stack back.
+abbrev pub leave : Result → (State → Result) → Result
+leave more _ = more
+leave stuck _ = stuck
+leave (falls s) next = next s
+leave (jumps zero s) next = next s
+leave (jumps (suc l) s) _ = jumps l s
+leave (returns s) _ = returns s
+
+-- A turn of a loop ended. Only a jump to it begins another.
+abbrev pub turn : Result → (again next : State → Result) → Result
+turn more _ _ = more
+turn stuck _ _ = stuck
+turn (falls s) _ next = next s
+turn (jumps zero s) again _ = again s
+turn (jumps (suc l) s) _ _ = jumps l s
+turn (returns s) _ _ = returns s
+
+-- A function ended, with its value on top of the stack. The caller has its own stack and locals back.
+abbrev pub answer : State → List ℕ → State → (State → Result) → Result
+answer caller l s next = answered s.stack
+  where
+    answered : List ℕ → Result
+    answered [] = stuck
+    answered (x ∷ _) = next (record s { stack = x ∷ l; locals = caller.locals })
+
+abbrev pub back : State → List ℕ → Result → (State → Result) → Result
+back _ _ more _ = more
+back _ _ stuck _ = stuck
+back caller l (falls s) next = answer caller l s next
+back caller l (returns s) next = answer caller l s next
+back caller l (jumps zero s) next = answer caller l s next
+back _ _ (jumps (suc _) _) _ = stuck
+
+abbrev pub enter : Function → State → State
+enter f s =
+    record s { stack = []; locals = reverse (take (length f.takes) s.stack) ++ replicate f.locals 0 }
+
+abbrev pub pop : List ℕ → State → (ℕ → State → Result) → Result
+pop [] _ _ = stuck
+pop (x ∷ l) s next = next x (with_stack l s)
+
+abbrev pub find : List Function → ℕ → (Function → Result) → Result
+find [] _ _ = stuck
+find (f ∷ _) zero next = next f
+find (_ ∷ fs) (suc n) next = find fs n next
+
+-- `steps` instructions deep into code. `size` is the memory's, in bytes. Too few steps give `more`. The claims are about
+-- all numbers of steps from some number on.
+unfoldable pub run : List Function → (size steps : ℕ) → Code → State → Result
+run fs size zero _ s = more
+run fs size (suc n) end s = falls s
+run fs size (suc n) (unreachable _) s = stuck
+run fs size (suc n) (return _) s = returns s
+run fs size (suc n) (br l _) s = jumps l s
+run fs size (suc n) (br_if l rest) s =
+    pop s.stack s λ x s'. cond (eqb x 0) (run fs size n rest s') (jumps l s')
+run fs size (suc n) (block body rest) s =
+    leave (run fs size n body (with_stack [] s)) λ s'. run fs size n rest (with_stack s.stack s')
+run fs size (suc n) (loop body rest) s =
+    turn (run fs size n body (with_stack [] s))
+      (λ s'. run fs size n (loop body rest) (with_stack s.stack s'))
+      λ s'. run fs size n rest (with_stack s.stack s')
+run fs size (suc n) (if_else first other rest) s =
+    pop s.stack s λ x s'.
+      leave (run fs size n (cond (eqb x 0) other first) (with_stack [] s'))
+        λ s''. run fs size n rest (with_stack s'.stack s'')
+run fs size (suc n) (call f rest) s =
+    find fs f λ g.
+      cond (leb (length g.takes) (length s.stack))
+        (back s (drop (length g.takes) s.stack) (run fs size n g.body (enter g s)) λ s'. run fs size n rest s')
+        stuck
+run fs size (suc n) (local_get x rest) s =
+    run fs size n rest (push (get_or s.locals x 0) s.stack s)
+run fs size (suc n) (local_set x rest) s =
+    pop s.stack s λ v s'. run fs size n rest (record s' { locals = set s'.locals x v })
+run fs size (suc n) (local_tee x rest) s =
+    pop s.stack s λ v s'. run fs size n rest (record s { locals = set s.locals x v })
+run fs size (suc n) (global_get x rest) s =
+    run fs size n rest (push (get_or s.globals x 0) s.stack s)
+run fs size (suc n) (global_set x rest) s =
+    pop s.stack s λ v s'. run fs size n rest (record s' { globals = set s'.globals x v })
+run fs size (suc n) (const v rest) s = run fs size n rest (push v s.stack s)
+run fs size (suc n) (load offset rest) s =
+    pop s.stack s λ a s'.
+      cond (leb (a + offset + 4) size)
+        (run fs size n rest (push (word s'.memory (a + offset)) s'.stack s')) stuck
+run fs size (suc n) (store offset rest) s =
+    pop s.stack s λ v s'.
+      pop s'.stack s' λ a s''.
+        cond (leb (a + offset + 4) size)
+          (run fs size n rest (record s'' { memory = put s''.memory (a + offset) v })) stuck
+run fs size (suc n) (v128_load offset rest) s =
+    pop s.stack s λ a s'.
+      cond (leb (a + offset + 16) size)
+        (run fs size n rest (push (words s'.memory (a + offset)) s'.stack s')) stuck
+run fs size (suc n) (v128_store offset rest) s =
+    pop s.stack s λ v s'.
+      pop s'.stack s' λ a s''.
+        cond (leb (a + offset + 16) size)
+          (run fs size n rest (record s'' { memory = put_words s''.memory (a + offset) v })) stuck
+run fs size (suc n) (unary op rest) s =
+    pop s.stack s λ a s'. run fs size n rest (chosen (alone op (s.choices 0) a) s')
+run fs size (suc n) (binary op rest) s =
+    pop s.stack s λ b s'.
+      pop s'.stack s' λ a s''. run fs size n rest (chosen (both op (s.choices 0) a b) s'')
+
+-- ---- A module
+
+-- `globals` has their first values, and `mutable` a 1 for each that code can change. An export is its name's bytes, its
+-- kind (0 a function, 2 a memory, 3 a global) and its index.
+pub record Module : Type 0 where
+  pub functions : List Function
+  pub globals : List ℕ
+  pub mutable : List ℕ
+  pub pages : ℕ
+  pub exports : List (List ℕ × ℕ × ℕ)

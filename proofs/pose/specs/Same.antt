@@ -1,0 +1,146 @@
+-- What it means that a finished module does what a plan says. `docs/ONE-MODULE.md` says it in words. This file has to be
+-- read and believed too, and the job's list of arrays, but not its plan.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.pose.specs.Decode use decode
+from Rattle.pose.specs.Plan use Array, Arrays, Env, Job, means, value
+from Rattle.pose.specs.Wasm use Function, Memory, Module, Result, State, bit, end, falls, run, stuck, word
+use Rattle.pose.specs.Wasm as Wasm
+from native.Bool use eqb, leb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, Mem, [], reverse, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- The call
+
+-- What JavaScript gives, and what the engine chooses: the function's name, the arguments' bits, the memory with its size
+-- in bytes, and the bits of each NaN that an operation makes.
+pub record Call : Type 0 where
+  pub name : List ℕ
+  pub arguments : List ℕ
+  pub memory : Memory
+  pub size : ℕ
+  pub choices : ℕ → ℕ
+
+abbrev pub argument : Call → ℕ → ℕ
+argument it x = get_or it.arguments x 0
+
+-- The bytes of an array's first n elements.
+abbrev pub Within : Call → Array → (n at : ℕ) → Type 0
+Within it x n at = (argument it x.address ≤ at) × at < argument it x.address + 4 * n
+
+abbrev pub Inside : Call → Array → ℕ → Type 0
+Inside it x at = Within it x (argument it x.length) at
+
+-- What the caller has to see to, as in C: each argument is 32 bits, each array lies in the memory, and one that is
+-- written shares no byte with another. Nothing is asked of the numbers in the arrays, nor of the addresses' alignment.
+pub record Proper (job : Job) (it : Call) : Type 0 where
+  pub counted : length it.arguments ≡ length job.takes
+  pub words : (x : ℕ) → argument it x < 2 ^ 32
+  pub bytes : (at : ℕ) → it.memory at < 2 ^ 8
+  pub small : it.size ≤ 2 ^ 32
+  pub fits : (x : Array) → Mem x job.arrays → argument it x.address + 4 * argument it x.length ≤ it.size
+  pub apart : (i j : ℕ) (x y : Array)
+      → get_elem? job.arrays i ≡ some x
+      → get_elem? job.arrays j ≡ some y
+      → x.written ≡ true
+      → (i ≡ j → ⊥)
+      → (at : ℕ)
+      → Inside it x at
+      → Inside it y at
+      → ⊥
+
+-- ---- The answer
+
+-- The arrays as the memory holds them. An array goes by the variable with its address.
+abbrev pub floats : Call → Memory → Arrays
+floats it m x j = value (word m (argument it x + 4 * j))
+
+abbrev pub env : Job → Call → Env
+env job it = record {
+  vars = argument it;
+  wholes = λ j. word it.memory (argument it job.wholes + 4 * j);
+  reals = λ x. value (argument it x);
+}
+
+-- Whether every array is long enough.
+abbrev pub enough : Call → List Array → Bool
+enough it [] = true
+enough it (x ∷ l) = leb x.least (argument it x.length) && enough it l
+
+abbrev pub answer : Job → Call → Arrays
+answer job it =
+    let before = floats it it.memory in cond (enough it job.arrays) (means (env job it) job.plan before) before
+
+-- The call ended in `s`. It gave 1, or 0 for arrays that are too short. Every array holds the plan's answer, with NaNs
+-- taken as one, and no other byte of the memory changed. Nor did an element from `least` on. The globals are as before.
+pub record Does (job : Job) (it : Call) (m : Module) (s : State) : Type 0 where
+  pub result : s.stack ≡ bit (enough it job.arrays) ∷ []
+  pub holds : (x : Array) (j : ℕ)
+      → Mem x job.arrays
+      → j < argument it x.length
+      → floats it s.memory x.address j ≡ answer job it x.address j
+  pub others : (at : ℕ)
+      → ((x : Array) → Mem x job.arrays → x.written ≡ true → Within it x x.least at → ⊥)
+      → s.memory at ≡ it.memory at
+  pub globals : s.globals ≡ m.globals
+
+-- ---- The module
+
+-- The function that is exported by this name.
+abbrev pub exported : List (List ℕ × ℕ × ℕ) → List ℕ → Option ℕ
+exported [] name = none
+exported ((given , kind , index) ∷ l) name =
+    cond (eqb kind 0 && same given name) (some index) (exported l name)
+  where
+    same : List ℕ → List ℕ → Bool
+    same [] [] = true
+    same (x ∷ xs) (y ∷ ys) = eqb x y && same xs ys
+    same _ _ = Bool.false
+
+abbrev pub starts : Module → Call → State
+starts m it = record {
+  stack = reverse it.arguments;
+  locals = [];
+  globals = m.globals;
+  memory = it.memory;
+  choices = it.choices;
+}
+
+-- The exported function's result after so many steps, called when the globals have their first values. That is every
+-- call: no global that can change is exported (`Sealed`), and each call leaves them as they were (`Does`).
+abbrev pub calls : Module → Call → ℕ → Result
+calls m it steps = elim (exported m.exports it.name) [
+  | none ↦ stuck
+  | some f ↦ run m.functions it.size steps (Wasm.call f end) (starts m it)
+]
+
+-- From so many steps on, the call has ended, always in the state s.
+abbrev pub Ends : Module → Call → (steps : ℕ) → State → Type 0
+Ends m it steps s = (k : ℕ) → steps ≤ k → calls m it k ≡ falls s
+
+abbrev pub Sealed : Module → Type 0
+Sealed m =
+    (x : List ℕ × ℕ × ℕ) → Mem x m.exports → x.1 ≡ 3 → get_or m.mutable x.2 0 ≡ 0
+
+-- The exported function has these types, so JavaScript's numbers become the arguments' bits as they should.
+pub record Typed (job : Job) (m : Module) (name : List ℕ) : Type 0 where
+  pub index : ℕ
+  pub function : Function
+  pub is_exported : exported m.exports name ≡ some index
+  pub is_there : get_elem? m.functions index ≡ some function
+  pub takes : function.takes ≡ job.takes
+  pub gives : function.gives ≡ 0x7f ∷ []
+
+-- These bytes are a module that, however it is called and whatever NaNs the engine makes, ends with the plan's answer.
+pub record Same (job : Job) (name bytes : List ℕ) : Type 0 where
+  pub it : Module
+  pub decodes : decode bytes ≡ some it
+  pub closed : Sealed it
+  pub typed : Typed job it name
+  pub answers : (c : Call)
+      → c.name ≡ name
+      → Proper job c
+      → (steps : ℕ) × (s : State) × Ends it c steps s × Does job c it s

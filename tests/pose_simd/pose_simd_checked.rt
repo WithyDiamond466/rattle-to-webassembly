@@ -1,0 +1,94 @@
+//! The pose function of tests/pose/pose.rt with vectors of four.
+
+use std::simd::f32x4;
+use std::simd::prelude::*;
+
+const N: usize = 50;
+const E: usize = 14;
+
+/// The check Rust makes when it takes `count` values of a slice from `at` on.
+#[inline]
+fn guard<T>(s: &[T], at: usize, count: usize) {
+    if at > s.len() || s.len() - at < count {
+        std::process::abort();
+    }
+}
+
+#[inline]
+fn load(s: &[f32], at: usize) -> f32x4 {
+    guard(s, at, 4);
+    f32x4::from_slice(&s[at..])
+}
+
+#[inline]
+fn store(v: f32x4, s: &mut [f32], at: usize) {
+    guard(s, at, 4);
+    v.copy_to_slice(&mut s[at..]);
+}
+
+/// Column `c` of `m * v`.
+#[inline]
+fn column(m0: f32x4, m1: f32x4, m2: f32x4, m3: f32x4, x: f32, y: f32, z: f32, v: f32) -> f32x4 {
+    m0 * f32x4::splat(x) + m1 * f32x4::splat(y) + m2 * f32x4::splat(z) + m3 * f32x4::splat(v)
+}
+
+pub fn frame(
+    a: &[f32],
+    b: &[f32],
+    p: &[f32],
+    parent: &[i32],
+    inv: &[f32],
+    w: &mut [f32],
+    out: &mut [f32],
+    t: f32,
+    solves: u32,
+) {
+    let mut e = 0usize;
+    while e < E {
+        let k = (t + e as f32 * 0.07) % 1.0;
+        let mut solve = 0u32;
+        while solve < solves {
+            let mut i = 0usize;
+            while i < N {
+                guard(p, i * 3, 3);
+                guard(parent, i, 1);
+                let (qa, qb) = (load(a, i * 4), load(b, i * 4));
+                let d = (qa * qb).reduce_sum();
+                let g = if d < 0.0 { -k } else { k };
+                let q = qa * f32x4::splat(1.0 - k) + qb * f32x4::splat(g);
+                let u = (q * f32x4::splat(1.0 / (q * q).reduce_sum().sqrt())).to_array();
+                let (x, y, z, v) = (u[0], u[1], u[2], u[3]);
+                let (x2, y2, z2) = (x + x, y + y, z + z);
+                let at = (e * N + i) * 16;
+                if parent[i] < 0 {
+                    store(f32x4::from_array([1.0 - y * y2 - z * z2, x * y2 + v * z2, x * z2 - v * y2, 0.0]), w, at);
+                    store(f32x4::from_array([x * y2 - v * z2, 1.0 - x * x2 - z * z2, y * z2 + v * x2, 0.0]), w, at + 4);
+                    store(f32x4::from_array([x * z2 + v * y2, y * z2 - v * x2, 1.0 - x * x2 - y * y2, 0.0]), w, at + 8);
+                    store(f32x4::from_array([p[i * 3], p[i * 3 + 1], p[i * 3 + 2], 1.0]), w, at + 12);
+                } else {
+                    let o = (e * N + parent[i] as usize) * 16;
+                    let (m0, m1, m2, m3) = (load(w, o), load(w, o + 4), load(w, o + 8), load(w, o + 12));
+                    store(column(m0, m1, m2, m3, 1.0 - y * y2 - z * z2, x * y2 + v * z2, x * z2 - v * y2, 0.0), w, at);
+                    store(column(m0, m1, m2, m3, x * y2 - v * z2, 1.0 - x * x2 - z * z2, y * z2 + v * x2, 0.0), w, at + 4);
+                    store(column(m0, m1, m2, m3, x * z2 + v * y2, y * z2 - v * x2, 1.0 - x * x2 - y * y2, 0.0), w, at + 8);
+                    store(column(m0, m1, m2, m3, p[i * 3], p[i * 3 + 1], p[i * 3 + 2], 1.0), w, at + 12);
+                }
+                i += 1;
+            }
+            solve += 1;
+        }
+        let mut i = 0usize;
+        while i < N {
+            let (at, j) = ((e * N + i) * 16, i * 16);
+            let (m0, m1, m2, m3) = (load(w, at), load(w, at + 4), load(w, at + 8), load(w, at + 12));
+            let mut c = 0usize;
+            while c < 16 {
+                guard(inv, j + c, 4);
+                store(column(m0, m1, m2, m3, inv[j + c], inv[j + c + 1], inv[j + c + 2], inv[j + c + 3]), out, at + c);
+                c += 4;
+            }
+            i += 1;
+        }
+        e += 1;
+    }
+}

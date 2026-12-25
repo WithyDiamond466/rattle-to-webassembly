@@ -1,0 +1,177 @@
+// Six programs that live on the heap. Rattle and Rust compile this same file, and heap.mjs has them in JavaScript. Each gives a number made
+// of all that it computed, which has to be the same everywhere.
+use std::collections::BTreeMap;
+
+fn chance(seed: &mut u32) -> u32 {
+    *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+    *seed >> 8
+}
+
+fn mix(h: u32, x: u32) -> u32 {
+    (h ^ x).wrapping_mul(16777619)
+}
+
+/// Fills a vector one by one, sorts it, throws some out, and makes another from it.
+pub fn vectors(n: u32) -> u32 {
+    let mut seed = n;
+    let mut all: Vec<u32> = Vec::new();
+    for _ in 0..n {
+        all.push(chance(&mut seed) % 100000);
+    }
+    all.sort();
+    all.dedup();
+    all.retain(|x| x % 3 != 0);
+    let other: Vec<u32> = all.iter().map(|x| x.wrapping_mul(7) % 1000).collect();
+    let mut h = 1;
+    for i in 0..all.len() {
+        h = mix(h, all[i].wrapping_add(other[all.len() - 1 - i]));
+    }
+    h
+}
+
+/// Puts numbers in a sorted map, finds and removes some, and goes through it in order.
+pub fn maps(n: u32) -> u32 {
+    let mut seed = n;
+    let mut map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut h = 1;
+    for i in 0..n {
+        map.insert(chance(&mut seed) % (n * 2), i);
+    }
+    for _ in 0..n {
+        if let Some(x) = map.get(&(chance(&mut seed) % (n * 2))) {
+            h = mix(h, *x);
+        }
+    }
+    for _ in 0..n / 2 {
+        if let Some(x) = map.remove(&(chance(&mut seed) % (n * 2))) {
+            h = mix(h, x);
+        }
+    }
+    for (k, x) in map.iter() {
+        h = mix(h, k ^ x);
+    }
+    h
+}
+
+/// Writes numbers into a long text, then takes that apart again.
+pub fn strings(n: u32) -> u32 {
+    let mut seed = n;
+    let mut text = String::new();
+    for i in 0..n {
+        if i > 0 {
+            text.push_str(if i % 10 == 0 { ";" } else { "," });
+        }
+        text.push_str("item");
+        text.push_str(&(chance(&mut seed) % 100000).to_string());
+    }
+    let mut h = text.len() as u32;
+    let mut names: Vec<String> = Vec::new();
+    for line in text.split(';') {
+        for word in line.split(',') {
+            if let Ok(x) = word[4..].parse::<u32>() {
+                h = mix(h, x);
+            }
+            if word.ends_with('7') {
+                names.push(word.to_uppercase());
+            }
+        }
+    }
+    mix(h, names.join(" ").len() as u32)
+}
+
+#[derive(Drop)]
+struct Tree {
+    value: u32,
+    left: Option<Box<Tree>>,
+    right: Option<Box<Tree>>,
+}
+
+fn plant(depth: u32, value: u32) -> Option<Box<Tree>> {
+    if depth == 0 {
+        return None;
+    }
+    let (left, right) = (plant(depth - 1, value * 2), plant(depth - 1, value * 2 + 1));
+    Some(Box::new(Tree { value, left, right }))
+}
+
+fn count(tree: &Option<Box<Tree>>, h: u32) -> u32 {
+    match tree {
+        Some(it) => count(&it.right, mix(count(&it.left, h), it.value)),
+        None => h,
+    }
+}
+
+/// Makes trees of boxes, goes through them, and gives them back.
+pub fn boxes(n: u32) -> u32 {
+    let mut h = 1;
+    for i in 0..n {
+        h = count(&plant(9, i % 7 + 1), h);
+    }
+    h
+}
+
+#[derive(Drop)]
+enum Term {
+    Number(f64),
+    Input,
+    Add(Box<Term>, Box<Term>),
+    Times(Box<Term>, Box<Term>),
+    Less(Box<Term>),
+}
+
+fn term(depth: u32, seed: &mut u32) -> Term {
+    let kind = chance(seed) % if depth == 0 { 2 } else { 8 };
+    match kind {
+        0 => Term::Number((chance(seed) % 100) as f64 / 8.0),
+        1 => Term::Input,
+        2 | 3 | 4 => {
+            let first = term(depth - 1, seed);
+            Term::Add(Box::new(first), Box::new(term(depth - 1, seed)))
+        }
+        5 | 6 => {
+            let first = term(depth - 1, seed);
+            Term::Times(Box::new(first), Box::new(term(depth - 1, seed)))
+        }
+        _ => Term::Less(Box::new(term(depth - 1, seed))),
+    }
+}
+
+fn value(term: &Term, x: f64) -> f64 {
+    match term {
+        Term::Number(it) => *it,
+        Term::Input => x,
+        Term::Add(a, b) => value(a, x) + value(b, x),
+        Term::Times(a, b) => value(a, x) * value(b, x) * 0.125,
+        Term::Less(a) => 0.5 - value(a, x),
+    }
+}
+
+/// Makes formulas as trees of an enum, and works each out for many numbers.
+pub fn formulas(n: u32) -> u32 {
+    let mut seed = n;
+    let mut h = 1;
+    for _ in 0..n {
+        let it = term(7, &mut seed);
+        let mut sum = 0.0;
+        for i in 0..20u32 {
+            sum += value(&it, i as f64 * 0.25);
+        }
+        h = mix(h, (sum * 0.0009765625) as i32 as u32);
+    }
+    h
+}
+
+/// Writes decimal numbers as text, and reads them back.
+pub fn decimals(n: u32) -> u32 {
+    let mut seed = n;
+    let mut h = 1;
+    for i in 0..n {
+        let x = chance(&mut seed) as f64 / (i % 1000 + 1) as f64;
+        let text = x.to_string();
+        h = mix(h, text.len() as u32);
+        if text.parse::<f64>() == Ok(x) {
+            h = mix(h, 1);
+        }
+    }
+    h
+}

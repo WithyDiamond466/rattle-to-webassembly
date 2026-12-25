@@ -1,0 +1,40 @@
+-- The checker says yes to both modules: this is computed, not argued.
+
+from Rattle.pose.specs.Check use
+    same_num, add_lit, add_term, add_fetch, add, scale, quarter, put_num, lacks, same_one, same_two, same_term,
+    has, steady, put_term, same_test, under, limit, most, least, known, compared, decide, settle, find_array,
+    opened, with_sign_of, measured, learn, fork, changed, forget, unwritten, spares, spared, lasting,
+    lasting_facts, guess, put_shape, covers_one, covers, same_list, finished, none_of, closes, after_block,
+    after_loop, after_call, get_function, zeros, turn_of, last_of, place, small, if_small, element, as_real,
+    made_one, made_two, shape_one, shape_two, loaded, loaded_real, loaded_four, stored, stored_four, walk,
+    arguments_down, begins, right_answer, finishes, sealed, new_address, orderly, typed, accepts_function,
+    accepts, check
+from Rattle.pose.specs.Decode use decode
+from Rattle.pose.specs.PlainModule use bytes
+use Rattle.pose.specs.VectorModule as VectorModule
+from Rattle.pose.specs.Pose use name, pose, vector_pose
+from native.List use replicate
+from std.Bool use true
+from std.Path use refl, ◌≡◌
+
+pub plain_yes : check pose name bytes ≡ true
+unfolding
+    same_num add_lit add_term add_fetch add scale quarter put_num lacks same_one same_two same_term has steady
+    put_term same_test under limit most least known compared decide settle find_array opened with_sign_of
+    measured learn fork changed forget unwritten spares spared lasting lasting_facts guess put_shape covers_one
+    covers same_list finished none_of closes after_block after_loop after_call get_function zeros turn_of
+    last_of place small if_small element as_real made_one made_two shape_one shape_two loaded loaded_real
+    loaded_four stored stored_four walk arguments_down begins right_answer finishes sealed new_address orderly
+    typed accepts_function accepts check decode bytes replicate
+plain_yes = refl
+
+pub vector_yes : check vector_pose name VectorModule.bytes ≡ true
+unfolding
+    same_num add_lit add_term add_fetch add scale quarter put_num lacks same_one same_two same_term has steady
+    put_term same_test under limit most least known compared decide settle find_array opened with_sign_of
+    measured learn fork changed forget unwritten spares spared lasting lasting_facts guess put_shape covers_one
+    covers same_list finished none_of closes after_block after_loop after_call get_function zeros turn_of
+    last_of place small if_small element as_real made_one made_two shape_one shape_two loaded loaded_real
+    loaded_four stored stored_four walk arguments_down begins right_answer finishes sealed new_address orderly
+    typed accepts_function accepts check decode VectorModule.bytes replicate
+vector_yes = refl

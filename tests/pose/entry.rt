@@ -1,0 +1,16 @@
+
+/// For JavaScript: each array as a pointer and a length.
+pub unsafe fn pose_frame(
+    a: *const f32, na: usize, b: *const f32, nb: usize, p: *const f32, np: usize,
+    parent: *const i32, nparent: usize, inv: *const f32, ninv: usize,
+    w: *mut f32, nw: usize, out: *mut f32, nout: usize, t: f32, solves: u32,
+) {
+    unsafe {
+        frame(
+            std::slice::from_raw_parts(a, na), std::slice::from_raw_parts(b, nb),
+            std::slice::from_raw_parts(p, np), std::slice::from_raw_parts(parent, nparent),
+            std::slice::from_raw_parts(inv, ninv), std::slice::from_raw_parts_mut(w, nw),
+            std::slice::from_raw_parts_mut(out, nout), t, solves,
+        )
+    }
+}

@@ -1,0 +1,238 @@
+-- A float's bits and its value: what `Wasm` computes on bits is what `Plan` computes on values, where all NaNs are one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.pose.specs.Lemmas.Numbers use by_test, eqb_no, gt_of, le_of, leb_no, leb_yes, ltb_no
+from Rattle.pose.specs.Plan use value
+from Rattle.pose.specs.Wasm use float, some_nan, spelled
+from RattleFloats.Proofs.Fractions use //_same
+from RattleFloats.Proofs.RoundRat use round_rat-//
+from RattleFloats.Rounds use round_rat
+from RattleIeee.Arithmetic use add, div, mul, rem, sqrt, sub, sum, to_whole, toward_zero
+from RattleIeee.Bits use hid, of_fields, ones, top
+from RattleIeee.Compare use lt
+from RattleIeee.Float use
+    Float, binary32, canonical_nan, canonicalize, down, emax, fin, inf, is_nan, is_sign_negative, low, nan, neg,
+    up, with_sign
+from RattleIeee.Round use round
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is, of_bits-to_bits, to_bits-lt
+from RattleSep.Proofs.Ieee.Class use fits, fits→Proper
+from RattleSep.Proofs.Ieee.Exact use HasValue, round_exact, round_whole
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleSep.Proofs.Ieee.Nan use Canonical, is_nan-round
+from RattleSep.Proofs.Ieee.Signs use with_sign-round
+from RattleTriples.Tests use T
+from native.Bool use leb, ltb
+from native.Nat use div-add-mod, div-le_self, div-one, mul-le-mul, mul-one, one-mul, pow-add, zero-div, zero-mul
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- One NaN is as good as another
+
+pub canonicalize-is_nan : (x : Float) → is_nan x ≡ true → canonicalize x ≡ canonical_nan
+canonicalize-is_nan x h = grind_qf h
+
+pub canonicalize-keeps : (x : Float) → is_nan x ≡ false → canonicalize x ≡ x
+canonicalize-keeps x h = grind_qf h
+
+pub add-canonicalize : (x y : Float)
+    → add binary32 (canonicalize x) (canonicalize y) ≡ add binary32 x y
+add-canonicalize x y = grind_qf
+
+pub sub-canonicalize : (x y : Float)
+    → sub binary32 (canonicalize x) (canonicalize y) ≡ sub binary32 x y
+sub-canonicalize x y = grind_qf
+
+pub mul-canonicalize : (x y : Float)
+    → mul binary32 (canonicalize x) (canonicalize y) ≡ mul binary32 x y
+mul-canonicalize x y = grind_qf
+
+pub div-canonicalize : (x y : Float)
+    → div binary32 (canonicalize x) (canonicalize y) ≡ div binary32 x y
+div-canonicalize x y = grind_qf
+
+pub sqrt-canonicalize : (x : Float) → sqrt binary32 (canonicalize x) ≡ sqrt binary32 x
+sqrt-canonicalize x = grind_qf
+
+pub whole-canonicalize :
+    (x : Float) → to_whole toward_zero binary32 (canonicalize x) ≡ to_whole toward_zero binary32 x
+whole-canonicalize x = grind_qf
+
+pub lt-canonicalize : (x y : Float) → lt (canonicalize x) (canonicalize y) ≡ lt x y
+lt-canonicalize x y = grind_qf
+
+pub neg-canonicalize : (x : Float) → canonicalize (neg (canonicalize x)) ≡ canonicalize (neg x)
+neg-canonicalize x = grind_qf
+
+pub with_sign-canonicalize :
+    (s : Bool) (x : Float) → canonicalize (with_sign s (canonicalize x)) ≡ canonicalize (with_sign s x)
+with_sign-canonicalize s x = grind_qf
+
+-- ---- Bits
+
+pub some_nan-is_nan : (c : ℕ) → is_nan (float (some_nan c)) ≡ true
+some_nan-is_nan c =
+    let field : some_nan c % top binary32 / hid binary32 ≡ ones binary32 = omega in
+    let digits : some_nan c % hid binary32 ≡ suc (c / 2 % (2 ^ 23 - 1)) = omega in
+    sym (nan_bits_is binary32 (some_nan c)) ∙ rw (field, digits, eqb_no (suc (c / 2 % (2 ^ 23 - 1))) 0 omega) refl
+
+pub some_nan-lt : (c : ℕ) → some_nan c < 2 ^ 32
+some_nan-lt c = omega
+
+-- An operation's result has the bits of its value.
+pub value-spelled : (c : ℕ) (x : Float) → T (fits binary32 x) → Canonical x → value (spelled c x) ≡ x
+value-spelled c x held one = by_test (is_nan x)
+    (λ yes. rw yes (canonicalize-is_nan _ (some_nan-is_nan c) ∙ sym (one (rw yes tt))))
+    λ no. rw no (ap canonicalize (of_bits-to_bits binary32 x held) ∙ canonicalize-keeps x no)
+
+pub spelled-lt : (c : ℕ) (x : Float) → T (fits binary32 x) → spelled c x < 2 ^ 32
+spelled-lt c x held = by_test (is_nan x) (λ yes. rw yes (some_nan-lt c)) λ no. rw no (to_bits-lt binary32 x held)
+
+-- ---- Signs
+
+pub of_fields-sign :
+    (s t : Bool) (x d : ℕ) → with_sign t (of_fields binary32 s x d) ≡ of_fields binary32 t x d
+of_fields-sign s t zero d = grind_qf
+of_fields-sign s t (suc x) d = grind_qf
+
+pub of_fields-negative :
+    (s : Bool) (x d : ℕ) → is_sign_negative (of_fields binary32 s x d) ≡ s
+of_fields-negative s zero d = grind_qf
+of_fields-negative s (suc x) d = grind_qf
+
+pub with_sign-neg : (x : Float) → neg x ≡ with_sign (not (is_sign_negative x)) x
+with_sign-neg x = grind_qf
+
+turned_sign : (a : ℕ) → a < 2 ^ 32 → leb (2 ^ 31) ((a + 2 ^ 31) % 2 ^ 32) ≡ not (leb (2 ^ 31) a)
+turned_sign a small = by_test (leb (2 ^ 31) a) 
+    (λ h.
+      let big = le_of (2 ^ 31) a h in
+      rw h (leb_no (2 ^ 31) ((a + 2 ^ 31) % 2 ^ 32) omega))
+    λ h.
+      let less = gt_of (2 ^ 31) a h in
+      rw h (leb_yes (2 ^ 31) ((a + 2 ^ 31) % 2 ^ 32) omega)
+
+pub value-neg : (a : ℕ) → a < 2 ^ 32 → value ((a + 2 ^ 31) % 2 ^ 32) ≡ canonicalize (neg (value a))
+value-neg a small =
+    let a' = (a + 2 ^ 31) % 2 ^ 32 in
+    let rest : a' % top binary32 ≡ a % top binary32 = omega in
+    let digits : a' % hid binary32 ≡ a % hid binary32 = omega in
+    let turned : leb (top binary32) a' ≡ not (leb (top binary32) a) = turned_sign a small in
+    let bits : float a' ≡ with_sign (not (leb (top binary32) a)) (float a) =
+      rw (rest, digits, turned) (sym (of_fields-sign (leb (top binary32) a) (not (leb (top binary32) a)) (a % top binary32 / hid binary32) (a % hid binary32))) in
+    let sign = of_fields-negative (leb (top binary32) a) (a % top binary32 / hid binary32) (a % hid binary32) in
+    ap canonicalize (bits ∙ ap (λ s. with_sign (not s) (float a)) (sym sign) ∙ sym (with_sign-neg (float a)))
+    ∙ sym (neg-canonicalize (float a))
+
+pub value-copysign : (a b : ℕ)
+    → a < 2 ^ 32
+    → b < 2 ^ 32
+    → value (a % 2 ^ 31 + b / 2 ^ 31 * 2 ^ 31) ≡ canonicalize (with_sign (is_sign_negative (float b)) (value a))
+value-copysign a b a_small b_small =
+    let c = a % 2 ^ 31 + b / 2 ^ 31 * 2 ^ 31 in
+    let rest : c % top binary32 ≡ a % top binary32 = omega in
+    let digits : c % hid binary32 ≡ a % hid binary32 = omega in
+    let taken : leb (top binary32) c ≡ leb (top binary32) b =
+      by_test (leb (2 ^ 31) b)
+        (λ h. let big = le_of (2 ^ 31) b h in rw h (leb_yes (2 ^ 31) c omega))
+        λ h. let less = gt_of (2 ^ 31) b h in rw h (leb_no (2 ^ 31) c omega) in
+    let bits : float c ≡ with_sign (leb (top binary32) b) (float a) =
+      rw (rest, digits, taken) (sym (of_fields-sign (leb (top binary32) a) (leb (top binary32) b) (a % top binary32 / hid binary32) (a % hid binary32))) in
+    let sign = of_fields-negative (leb (top binary32) b) (b % top binary32 / hid binary32) (b % hid binary32) in
+    ap canonicalize (bits ∙ ap (λ s. with_sign s (float a)) (sym sign))
+    ∙ sym (with_sign-canonicalize _ (float a))
+
+-- ---- The remainder by 1
+
+abbrev pub one_float : Float
+one_float = value 0x3f800000
+
+one_is : one_float ≡ fin false 1 (pos 0)
+one_is = refl
+
+-- A finite value's whole part is exact.
+whole_part : (s : Bool) (m : ℕ) (e : ℤ)
+    → T (fits binary32 (fin s m e))
+    → HasValue (round binary32 s (m * up e / down e) 1) s (m * up e / down e) 1
+whole_part s zero e held =
+    let nothing : 0 * up e / down e ≡ 0 = rw (zero-mul (up e)) (zero-div (down e)) in
+    rw nothing (round_whole binary32 s 0 omega)
+whole_part s (suc m) (pos k) held =
+    let (_, short, _, range) = fits→Proper binary32 s m (pos k) held in
+    let n = suc m * 2 ^ k in
+    let shifted : suc m * 2 ^ (k + low binary32) ≡ n * 2 ^ low binary32 =
+      ap (suc m *◌) (pow-add 2 k (low binary32)) ∙ omega in
+    let in_range : suc m * 2 ^ (k + low binary32) < 2 ^ (low binary32 + suc (emax binary32)) =
+      rw shifted (omega range) in
+    rw (div-one n)
+      (round_exact binary32 s n 1 (suc m) (k + low binary32) omega short in_range (omega shifted))
+whole_part s (suc m) (negsuc k) held =
+    let (_, short, _, _) = fits→Proper binary32 s m (negsuc k) held in
+    round_whole binary32 s (suc m * 1 / 2 ^ suc k) (omega (div-le_self (suc m * 1) (2 ^ suc k), short))
+
+-- Rounding sees only the ratio.
+round-ratio : (s : Bool) (a c b d : ℕ)
+    → 0 < c
+    → 0 < d
+    → a * d ≡ b * c
+    → round binary32 s a c ≡ round binary32 s b d
+round-ratio s a c b d c_pos d_pos same =
+    let plain : round binary32 false a c ≡ round binary32 false b d =
+      sym (round_rat-// binary32 a c c_pos)
+      ∙ ap (round_rat binary32) (//_same a c b d c_pos d_pos same)
+      ∙ round_rat-// binary32 b d d_pos in
+    sym (with_sign-round s binary32 false a c)
+    ∙ ap (with_sign s) plain
+    ∙ with_sign-round s binary32 false b d
+
+whole_is : (s : Bool) (m : ℕ) (e : ℤ)
+    → to_whole toward_zero binary32 (fin s m e) ≡ round binary32 s (m * up e / down e) 1
+whole_is true m e = refl
+whole_is false m e = refl
+
+by_ones : (a b : ℕ) → a * 1 % (1 * b) ≡ a % b
+by_ones a b = rw (mul-one a, one-mul b) refl
+
+less_sum : (s : Bool) (a b r c : ℕ)
+    → a ≡ b + r
+    → sum binary32 s a (not s) b c ≡ round binary32 (s && ltb b a) r c
+less_sum true a b r c same =
+    let rest : a - b ≡ r = omega in
+    rw (ltb_no a b omega, rest) refl
+less_sum false a b r c same =
+    let rest : a - b ≡ r = omega in
+    rw (ltb_no a b omega, rest) refl
+
+-- What is left of a number after its whole part w.
+difference : (s : Bool) (m : ℕ) (e : ℤ) (w : Float)
+    → HasValue w s (m * up e / down e) 1
+    → canonicalize (with_sign s (sub binary32 (fin s m e) w))
+      ≡ round binary32 s (m * up e * 1 % (1 * down e)) (down e * 1)
+difference s m e (nan _ _ _) never = absurd never
+difference s m e (inf _) never = absurd never
+difference s m e (fin t n d) (sign, value) =
+    let parts = div-add-mod (m * up e) (down e) in
+    let q = m * up e / down e in
+    let r = m * up e % down e in
+    let left : m * up e * down d ≡ n * up d * down e + r * down d =
+      omega (ap (◌* down d) parts, ap (◌* down e) value) in
+    let c_pos : 0 < down e * down d = mul-le-mul (down_pos e) (down_pos d) in
+    let taken : sub binary32 (fin s m e) (fin t n d)
+          ≡ round binary32 (s && ltb (n * up d * down e) (m * up e * down d)) (r * down d) (down e * down d) =
+      rw sign (less_sum s (m * up e * down d) (n * up d * down e) (r * down d) (down e * down d) left) in
+    let signed : with_sign s (sub binary32 (fin s m e) (fin t n d)) ≡ round binary32 s (r * down d) (down e * down d) =
+      ap (with_sign s) taken ∙ with_sign-round s binary32 _ (r * down d) (down e * down d) in
+    ap canonicalize signed
+    ∙ canonicalize-keeps _ (is_nan-round binary32 s (r * down d) (down e * down d))
+    ∙ round-ratio s (r * down d) (down e * down d) (m * up e * 1 % (1 * down e)) (down e * 1) c_pos
+      (omega (down_pos e)) (rw (by_ones (m * up e) (down e)) omega)
+
+pub rem_by_one : (x : Float)
+    → T (fits binary32 x)
+    → canonicalize (with_sign (is_sign_negative x) (sub binary32 x (to_whole toward_zero binary32 x)))
+      ≡ rem binary32 x one_float
+rem_by_one (nan _ _ _) held = refl
+rem_by_one (inf _) held = grind_qf
+rem_by_one (fin s m e) held =
+    rw (whole_is s m e)
+      (difference s m e (round binary32 s (m * up e / down e) 1) (whole_part s m e held))

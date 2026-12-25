@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use length, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use magnitude
+from Rattle.writer.crate.given use writer-impl-Writer-signed-given, writer-impl-Writer-unsigned-given
+from Rattle.writer.specs use Begins, HasRoom, signed, unsigned
+
+abbrev pub writer-impl-Writer-unsigned {𝓁} : writer-impl-Writer-unsigned-given {𝓁, _}
+writer-impl-Writer-unsigned = record {
+  loop-number = λ now.
+      Begins unsigned now.args.number now.number now.args.self.old.bytes now.self.old.bytes
+      × ((n : ℕ) → 0 < n → now.args.number < 128 ^ n
+          → (length now.self.old.bytes < length now.args.self.old.bytes + n)
+            × (now.number < 128 ^ (length now.args.self.old.bytes + n - length now.self.old.bytes)));
+  loop-number-measure = λ now. now.number;
+}
+
+abbrev pub writer-impl-Writer-signed {𝓁} : writer-impl-Writer-signed-given {𝓁, _}
+writer-impl-Writer-signed = record {
+  digits = λ now.
+      Begins signed now.args.number now.number now.args.self.old.bytes now.self.old.bytes
+      × ((n : ℕ) → HasRoom n now.args.number
+          → (length now.self.old.bytes ≤ length now.args.self.old.bytes + n)
+            × HasRoom (length now.args.self.old.bytes + n - length now.self.old.bytes) now.number);
+  digits-measure = λ now. magnitude now.number;
+}

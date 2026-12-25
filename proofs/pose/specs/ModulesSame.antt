@@ -1,0 +1,31 @@
+-- Both finished modules do what `frame` does, whatever the arguments, the memory and the engine's NaNs are.
+
+from Prim.Native.Nat use ℕ
+from Rattle.pose.specs.Check use check
+from Rattle.pose.specs.Lemmas.Plans use by_columns
+from Rattle.pose.specs.Lemmas.Together use joined
+from Rattle.pose.specs.Lemmas.Yes use plain_yes, vector_yes
+from Rattle.pose.specs.Pose use name, pose, vector_pose
+from Rattle.pose.specs.Sound use check-sound
+from Rattle.pose.specs.Together use SameAsFrame
+from std.Bool use true
+from std.List use List
+from std.Path use ◌≡◌
+use Rattle.pose.specs.PlainModule as PlainModule
+use Rattle.pose.specs.VectorModule as VectorModule
+
+-- If the checker says yes to a module, the module does what the source does. `pose` and `vector_pose` differ in the
+-- order in which the numbers are stored.
+pub yes_means_same : (name bytes : List ℕ) → check pose name bytes ≡ true → SameAsFrame name bytes
+yes_means_same called code accepted = joined called code (check-sound pose called code accepted)
+
+pub vector_yes_means_same : (name bytes : List ℕ) → check vector_pose name bytes ≡ true → SameAsFrame name bytes
+vector_yes_means_same called code accepted =
+    joined called code (by_columns called code (check-sound vector_pose called code accepted))
+
+-- It says yes to these two.
+pub plain_module : SameAsFrame name PlainModule.bytes
+plain_module = yes_means_same name PlainModule.bytes plain_yes
+
+pub vector_module : SameAsFrame name VectorModule.bytes
+vector_module = vector_yes_means_same name VectorModule.bytes vector_yes

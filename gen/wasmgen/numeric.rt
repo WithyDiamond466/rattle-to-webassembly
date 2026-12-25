@@ -1,0 +1,76 @@
+//! How each scalar type is held.
+
+use crate::ValType;
+use mir::{Format, IntTy, Ty};
+
+/// An integer's width and sign. A `bool` counts as an unsigned integer of one bit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Int {
+    pub(crate) width: u32,
+    pub(crate) signed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scalar {
+    Unit,
+    Int(Int),
+    F32,
+    F64,
+}
+
+pub(crate) fn scalar(ty: Ty) -> Option<Scalar> {
+    let (width, signed) = match ty {
+        Ty::Unit => return Some(Scalar::Unit),
+        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => return Some(Scalar::F32),
+        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => return Some(Scalar::F64),
+        Ty::Bool => (1, false),
+        Ty::Usize | Ty::RawPointer | Ty::NonNull => (64, false),
+        Ty::Isize => (64, true),
+        Ty::Int(IntTy::U128 | IntTy::I128) | Ty::Term(_) => return None,
+        Ty::Int(ty) => (ty.width(), ty.is_signed()),
+    };
+    Some(Scalar::Int(Int { width, signed }))
+}
+
+impl Scalar {
+    pub(crate) fn val_type(self) -> Option<ValType> {
+        match self {
+            Scalar::Unit => None,
+            Scalar::Int(ty) => Some(ty.val_type()),
+            Scalar::F32 => Some(ValType::F32),
+            Scalar::F64 => Some(ValType::F64),
+        }
+    }
+}
+
+impl Int {
+    pub(crate) fn is_wide(self) -> bool {
+        self.width == 64
+    }
+
+    pub(crate) fn val_type(self) -> ValType {
+        if self.is_wide() { ValType::I64 } else { ValType::I32 }
+    }
+
+    /// The width of the wasm value that holds it.
+    pub(crate) fn val_type_bits(self) -> u32 {
+        if self.is_wide() { 64 } else { 32 }
+    }
+
+    /// Whether an `i32` could hold bits that aren't the number's.
+    pub(crate) fn is_narrow(self) -> bool {
+        self.width < 32
+    }
+
+    /// The number whose bits in two's complement are these.
+    pub(crate) fn value(self, bits: u64) -> i64 {
+        if self.width == 64 {
+            return bits as i64;
+        }
+        let bits = bits & ((1 << self.width) - 1);
+        if self.signed && bits >> (self.width - 1) != 0 {
+            return bits as i64 - (1 << self.width);
+        }
+        bits as i64
+    }
+}

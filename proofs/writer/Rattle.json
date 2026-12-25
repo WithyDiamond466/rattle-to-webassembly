@@ -1,0 +1,1 @@
+{"name": "writer", "version": "0.1.0", "crates": {"writer": {"path": ".", "deps": ["std"]}}}

@@ -1,0 +1,1788 @@
+//! Translates one function of MIR to a graph, and that to wasm.
+
+use crate::emit::{self, Frame};
+use crate::graph::{Address, Callee, Graph, NodeId, Options, Region, Slot, Stmt};
+use crate::indirect::Crossing;
+use crate::long::long;
+use crate::numeric::{Int, Scalar, scalar};
+use crate::scan::{Effects, Scan};
+use crate::types::{Leaf, Part, leaves, part_of, tag_part};
+use crate::{Queue, ValType};
+use layout::{Environment, ItemMap, Kind, Layouts, ShapeId, View};
+use mir::{
+    Body, BulkOp, Entry, Function, GenericArg, Intrinsic, List, Local, Operand, Place, Projection,
+    Rvalue, Statement, Ty, WideOp,
+};
+
+pub(crate) type Outcome<T> = Result<T, String>;
+
+/// Where a MIR local's value is.
+#[derive(Clone, Drop)]
+enum Held {
+    /// It is set once, to these.
+    Once(Vec<NodeId>),
+    /// It can change, and each part has a slot.
+    Slots(Vec<u32>),
+    /// Its bytes are at this offset in the frame.
+    Bytes(u32),
+}
+
+/// A value of some type.
+#[derive(Clone, Drop)]
+pub(crate) enum Value {
+    Parts(Vec<NodeId>),
+    /// Its bytes are at an address, until memory changes.
+    At(Address),
+}
+
+#[derive(Drop)]
+pub(crate) struct Builder<'q, 'l, 'a> {
+    pub(crate) graph: Graph,
+    pub(crate) types: Vec<Ty>,
+    held: Vec<Option<Held>>,
+    scan: Scan,
+    pub(crate) layouts: &'q Layouts<'l>,
+    items: &'q ItemMap,
+    pub(crate) queue: &'q mut Queue<'a>,
+    /// What the function's generic terms are.
+    pub(crate) environment: Environment,
+    /// Where to note each statement that became a trap, if that is allowed.
+    traps: Option<&'q mut Vec<String>>,
+    /// The labels of the MIR blocks and loops around this.
+    targets: Vec<u32>,
+    last_label: u32,
+    frame_slot: u32,
+    frame_size: u32,
+    frame_align: u32,
+    /// What the storage around this takes.
+    storage: u32,
+    /// Where the caller wants a result that is held as bytes.
+    result_slot: Option<u32>,
+    result: Ty,
+    /// Which `v128` of how many a vector operation is at.
+    pub(crate) piece: u32,
+    pub(crate) pieces: u32,
+    /// Whether another function may run, which then needs to know how much of the stack this one takes.
+    makes_calls: bool,
+    calls: Vec<u32>,
+    calls_unknown: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct Compiled {
+    pub(crate) parameters: Vec<ValType>,
+    pub(crate) results: Vec<ValType>,
+    /// How the parameters and results go to and from JavaScript.
+    pub(crate) takes: Vec<Crossing>,
+    pub(crate) gives: Vec<Crossing>,
+    pub(crate) has_bytes: bool,
+    pub(crate) body: Vec<u8>,
+    /// The most that it takes of the stack, the functions that it calls, and whether it may call others too.
+    pub(crate) takes_stack: u32,
+    pub(crate) calls: Vec<u32>,
+    pub(crate) calls_unknown: bool,
+}
+
+pub(crate) fn compile(
+    function: &Function<'_>,
+    items: &ItemMap,
+    queue: &mut Queue<'_>,
+    traps: Option<&mut Vec<String>>,
+    options: Options,
+    checks_stack: bool,
+) -> Outcome<Compiled> {
+    if function.generics.parameter_count != 0 {
+        return Err(String::from("it is generic"));
+    }
+    let Entry::Start = function.entry else {
+        return Err(String::from("it is a coroutine"));
+    };
+    let mut lookup = items;
+    let Ok(layouts) = Layouts::new(&function.generics, &mut lookup) else {
+        return Err(String::from("a declaration is missing"));
+    };
+    let mut types = Vec::new();
+    for ty in function.parameters.clone() {
+        types.push(ty);
+    }
+    let parameter_count = types.len();
+    for ty in function.variables.clone() {
+        types.push(ty);
+    }
+    let Ok(environment) = queue.types.instantiate(&function.generics, &[]) else {
+        return Err(String::from("its types can't be worked out"));
+    };
+    let scan = Scan::new(types.len(), parameter_count, function.body.clone());
+    let mut builder = Builder {
+        graph: Graph::new(options),
+        types,
+        held: Vec::new(),
+        scan,
+        layouts: &layouts,
+        items,
+        queue,
+        environment,
+        traps,
+        targets: Vec::new(),
+        last_label: 0,
+        frame_slot: 0,
+        frame_size: 0,
+        frame_align: 16,
+        storage: 0,
+        result_slot: None,
+        result: function.result,
+        piece: 0,
+        pieces: 1,
+        makes_calls: false,
+        calls: Vec::new(),
+        calls_unknown: false,
+    };
+
+    let (mut parameters, mut takes) = (Vec::new(), Vec::new());
+    let results = match builder.leaves_of(function.result)? {
+        Some(leaves) => {
+            let mut results = Vec::new();
+            for leaf in leaves {
+                results.push(leaf.part.val_type());
+            }
+            results
+        }
+        None => {
+            parameters.push(ValType::I32);
+            takes.push(Crossing::Same);
+            builder.result_slot = Some(builder.graph.slot(ValType::I32));
+            Vec::new()
+        }
+    };
+    let mut has_bytes = builder.result_slot.is_some();
+    // All of the parameters' slots come first.
+    let mut arrived = Vec::new();
+    for index in 0..parameter_count {
+        let ty = builder.types[index];
+        let mut slots = Vec::new();
+        match builder.leaves_of(ty)? {
+            Some(leaves) => {
+                takes.append(&mut builder.crossings(ty)?);
+                for leaf in leaves {
+                    parameters.push(leaf.part.val_type());
+                    slots.push(builder.graph.slot(leaf.part.val_type()));
+                }
+            }
+            None => {
+                parameters.push(ValType::I32);
+                takes.push(Crossing::Same);
+                has_bytes = true;
+                slots.push(builder.graph.slot(ValType::I32));
+            }
+        }
+        arrived.push(slots);
+    }
+    builder.frame_slot = builder.graph.slot(ValType::I32);
+    for index in 0..builder.types.len() {
+        let held = builder.home(index)?;
+        builder.held.push(held);
+    }
+    for (index, slots) in arrived.iter().enumerate() {
+        let is_split = builder.leaves_of(builder.types[index])?.is_some();
+        let mut values = Vec::new();
+        for slot in slots {
+            values.push(builder.graph.read(*slot));
+        }
+        let value = if is_split {
+            Value::Parts(values)
+        } else {
+            Value::At(Address { base: values[0], constant: 0 })
+        };
+        builder.set(index as u32, value)?;
+    }
+    builder.body(function.body.clone())?;
+
+    let body = builder.graph.close();
+    let size = builder.frame_size.next_multiple_of(16);
+    // The scan also counts operators that may need a function of our library, whether or not they do.
+    let makes_calls = builder.scan.makes_calls || builder.makes_calls;
+    let frame = if size > 0 {
+        Some(Frame { slot: builder.frame_slot, size, align: builder.frame_align, makes_calls, is_checked: checks_stack })
+    } else {
+        None
+    };
+    let gives = builder.crossings(function.result)?;
+    has_bytes = has_bytes || takes.contains(&Crossing::Never) || gives.contains(&Crossing::Never);
+    Ok(Compiled {
+        body: emit::emit(&builder.graph, &body, parameters.len() as u32, frame),
+        parameters,
+        results,
+        takes,
+        gives,
+        has_bytes,
+        takes_stack: if size > 0 { size + if builder.frame_align > 16 { builder.frame_align } else { 0 } } else { 0 },
+        calls: builder.calls,
+        calls_unknown: builder.calls_unknown,
+    })
+}
+
+/// How much arithmetic, and how many slots, are worth doing for both sides of a branch.
+const MOST_BOTH: u32 = 4;
+
+fn is_integer(ty: ValType) -> bool {
+    ty == ValType::I32 || ty == ValType::I64
+}
+
+/// Whether a statement stays right one block further out, and sets no slot, so that what is known of them stays true.
+fn is_plain(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Let(_))
+}
+
+/// Whether one side of a branch only leaves this block, and the other does nothing.
+fn exits_by(stmt: &Stmt, label: u32) -> bool {
+    let Stmt::If(_, yes, no) = stmt else {
+        return false;
+    };
+    match (yes.stmts.as_slice(), no.stmts.as_slice()) {
+        ([Stmt::Exit(it)], []) | ([], [Stmt::Exit(it)]) => *it == label,
+        _ => false,
+    }
+}
+
+fn is_unreachable(body: &Body<'_>) -> bool {
+    matches!(body.clone().next(), Some(Statement::Unreachable))
+}
+
+/// The blocks that a body leaves, if it does nothing else.
+fn only_level(body: &Body<'_>) -> Option<u32> {
+    match body.clone().next() {
+        Some(Statement::Exit(level)) => Some(level),
+        _ => None,
+    }
+}
+
+pub(crate) fn unsupported<T>(what: String) -> Outcome<T> {
+    Err(format!("{what} isn't supported yet"))
+}
+
+impl<'q, 'l, 'a> Builder<'q, 'l, 'a> {
+    // Types.
+
+    pub(crate) fn shape(&self, ty: Ty) -> Outcome<ShapeId> {
+        match self.layouts.shape(ty) {
+            Some(shape) => Ok(shape),
+            None => Err(format!("the type {ty:?} has no layout")),
+        }
+    }
+
+    pub(crate) fn leaves_of(&self, ty: Ty) -> Outcome<Option<Vec<Leaf>>> {
+        Ok(leaves(self.layouts, self.shape(ty)?))
+    }
+
+    pub(crate) fn type_of(&self, operand: Operand) -> Outcome<Ty> {
+        match operand {
+            Operand::Copy(local) => match self.types.get(local as usize) {
+                Some(ty) => Ok(*ty),
+                None => Err(format!("there is no local {local}")),
+            },
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => Ok(ty),
+        }
+    }
+
+    pub(crate) fn scalar_type(&self, ty: Ty) -> Outcome<Scalar> {
+        match scalar(ty) {
+            Some(it) => Ok(it),
+            None => unsupported(format!("a value of the type {ty:?}")),
+        }
+    }
+
+    // Locals and the frame.
+
+    /// Room in the frame, which later storage may share once this storage's body ends.
+    fn room(&mut self, size: u64, align: u64) -> Outcome<u32> {
+        if align > 4096 {
+            return unsupported(format!("storage aligned to {align} bytes"));
+        }
+        self.frame_align = self.frame_align.max(align as u32);
+        let start = (self.storage as u64).next_multiple_of(align.max(1));
+        let end = start + size;
+        if end > 1 << 24 {
+            return unsupported(format!("a frame of {end} bytes"));
+        }
+        self.storage = end as u32;
+        self.frame_size = self.frame_size.max(self.storage);
+        Ok(start as u32)
+    }
+
+    fn home(&mut self, index: usize) -> Outcome<Option<Held>> {
+        let ty = self.types[index];
+        // A local that is never used may have a type that nothing else mentions.
+        if self.scan.uses[index] == 0 && self.layouts.shape(ty).is_none() {
+            return Ok(None);
+        }
+        let shape = self.shape(ty)?;
+        Ok(Some(match leaves(self.layouts, shape) {
+            Some(leaves) if self.scan.changes(index as u32) => {
+                let mut slots = Vec::new();
+                for leaf in leaves {
+                    slots.push(self.graph.slot(leaf.part.val_type()));
+                }
+                Held::Slots(slots)
+            }
+            Some(_) => Held::Once(Vec::new()),
+            None => {
+                let layout = self.layouts.layout(shape);
+                Held::Bytes(self.room(layout.size(), layout.align())?)
+            }
+        }))
+    }
+
+    fn frame_address(&mut self, offset: u32) -> Address {
+        let base = self.graph.read(self.frame_slot);
+        Address { base, constant: offset }
+    }
+
+    /// The slots of the locals that a region sets.
+    fn slots_of(&self, effects: &Effects) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        for local in &effects.sets {
+            if let Some(Held::Slots(slots)) = &self.held[*local as usize] {
+                for slot in slots {
+                    if !out.contains(slot) {
+                        out.push(*slot);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn writes(&self, effects: &Effects) -> bool {
+        if effects.writes {
+            return true;
+        }
+        for local in &effects.sets {
+            if let Some(Held::Bytes(_)) = &self.held[*local as usize] {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn set(&mut self, local: Local, value: Value) -> Outcome<()> {
+        let Some(held) = self.held[local as usize].clone() else {
+            return Ok(());
+        };
+        match (held, value) {
+            (Held::Once(_), Value::Parts(parts)) => {
+                self.held[local as usize] = Some(Held::Once(parts));
+            }
+            (Held::Slots(slots), Value::Parts(parts)) => {
+                let mut sets = Vec::new();
+                for (index, slot) in slots.iter().enumerate() {
+                    sets.push((*slot, parts[index]));
+                }
+                if !sets.is_empty() {
+                    self.graph.set(sets);
+                }
+            }
+            (Held::Bytes(offset), value) => {
+                let to = self.frame_address(offset);
+                self.store_value(to, self.types[local as usize], &value)?;
+            }
+            (Held::Once(_) | Held::Slots(_), Value::At(address)) => {
+                let value = self.load_value(address, self.types[local as usize], false)?;
+                if let Value::Parts(_) = &value {
+                    return self.set(local, value);
+                }
+                return Err(String::from("a value has two forms"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn value(&mut self, operand: Operand) -> Outcome<Value> {
+        match operand {
+            Operand::Copy(local) => match self.held[local as usize].clone() {
+                Some(Held::Once(parts)) => Ok(Value::Parts(parts)),
+                Some(Held::Slots(slots)) => {
+                    let mut parts = Vec::new();
+                    for slot in slots {
+                        parts.push(self.graph.read(slot));
+                    }
+                    Ok(Value::Parts(parts))
+                }
+                Some(Held::Bytes(offset)) => Ok(Value::At(self.frame_address(offset))),
+                None => Err(format!("the local {local} has no layout")),
+            },
+            Operand::Constant(ty, bits) if long(ty).is_some() => {
+                Ok(Value::Parts(self.long_constant(bits as u128).to_vec()))
+            }
+            Operand::WideConstant(ty, bits) if long(ty).is_some() => {
+                Ok(Value::Parts(self.long_constant(bits).to_vec()))
+            }
+            Operand::Constant(ty, bits) => Ok(Value::Parts(match self.scalar_type(ty)? {
+                Scalar::Unit => Vec::new(),
+                Scalar::Int(ty) => vec![self.int(ty, bits)],
+                Scalar::F32 => vec![self.graph.constant(ValType::F32, bits & 0xFFFF_FFFF, 0)],
+                Scalar::F64 => vec![self.graph.constant(ValType::F64, bits, 0)],
+            })),
+            Operand::WideConstant(_, _) => {
+                unsupported(String::from("a constant of over 64 bits"))
+            }
+        }
+    }
+
+    pub(crate) fn int(&mut self, ty: Int, bits: u64) -> NodeId {
+        let value = ty.value(bits);
+        if ty.is_wide() { self.graph.i64(value) } else { self.graph.i32(value as i32) }
+    }
+
+    /// A value of one part.
+    pub(crate) fn part(&mut self, operand: Operand) -> Outcome<NodeId> {
+        if let Value::Parts(parts) = self.value(operand)?
+            && parts.len() == 1
+        {
+            return Ok(parts[0]);
+        }
+        Err(format!("{operand:?} isn't one value"))
+    }
+
+    // Memory.
+
+    pub(crate) fn load_value(&mut self, address: Address, ty: Ty, is_unaligned: bool) -> Outcome<Value> {
+        let shape = self.shape(ty)?;
+        self.load_shape(address, shape, is_unaligned)
+    }
+
+    fn load_shape(&mut self, address: Address, shape: ShapeId, is_unaligned: bool) -> Outcome<Value> {
+        let Some(leaves) = leaves(self.layouts, shape) else {
+            return Ok(Value::At(address));
+        };
+        let mut parts = Vec::new();
+        for leaf in leaves {
+            let align = if is_unaligned { 0 } else { leaf.part.align() };
+            let ty = leaf.part.val_type();
+            parts.push(self.graph.load(leaf.part.load(), align, ty, address, leaf.offset));
+        }
+        Ok(Value::Parts(parts))
+    }
+
+    fn store_value(&mut self, address: Address, ty: Ty, value: &Value) -> Outcome<()> {
+        let shape = self.shape(ty)?;
+        self.store_shape(address, shape, value, false)
+    }
+
+    fn store_shape(
+        &mut self,
+        address: Address,
+        shape: ShapeId,
+        value: &Value,
+        is_unaligned: bool,
+    ) -> Outcome<()> {
+        let size = self.layouts.layout(shape).size();
+        let parts = match value {
+            Value::At(from) => {
+                self.copy(address, *from, size as u32);
+                return Ok(());
+            }
+            Value::Parts(parts) => parts,
+        };
+        let Some(leaves) = leaves(self.layouts, shape) else {
+            return Err(String::from("a value has two forms"));
+        };
+        let mut index = 0;
+        while index < leaves.len() {
+            let leaf = leaves[index];
+            if let Some((vector, count)) = self.whole_vector(&parts[index..], &leaves[index..]) {
+                let align = if is_unaligned { 0 } else { leaf.part.align() };
+                self.graph.store(0xFD000B, align, address, leaf.offset, vector);
+                index += count;
+                continue;
+            }
+            let align = if is_unaligned { 0 } else { leaf.part.align() };
+            self.graph.store(leaf.part.store(), align, address, leaf.offset, parts[index]);
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn copy(&mut self, to: Address, from: Address, size: u32) {
+        if size == 0 || (to.base == from.base && to.constant == from.constant) {
+            return;
+        }
+        // Small copies are quicker as loads and stores. All are loaded first, in case they overlap.
+        if size <= 64 {
+            let (mut offset, mut parts) = (0, Vec::new());
+            while offset < size {
+                let left = size - offset;
+                let (load, store, ty, step) = if left >= 8 {
+                    (0x29, 0x37, ValType::I64, 8)
+                } else if left >= 4 {
+                    (0x28, 0x36, ValType::I32, 4)
+                } else if left >= 2 {
+                    (0x2F, 0x3B, ValType::I32, 2)
+                } else {
+                    (0x2D, 0x3A, ValType::I32, 1)
+                };
+                parts.push((store, offset, self.graph.load(load, 0, ty, from, offset)));
+                offset += step;
+            }
+            for (store, offset, part) in parts {
+                self.graph.store(store, 0, to, offset, part);
+            }
+            return;
+        }
+        let to = self.whole(to);
+        let from = self.whole(from);
+        let size = self.graph.i32(size as i32);
+        self.graph.push(Stmt::Bulk(0xFC000A, [to, from, size]));
+        self.graph.wrote();
+    }
+
+    /// Fills with zeros.
+    fn clear(&mut self, to: Address, size: u32) {
+        if size <= 64 {
+            let mut offset = 0;
+            while offset < size {
+                let left = size - offset;
+                let (store, step) = if left >= 8 {
+                    (0x37, 8)
+                } else if left >= 4 {
+                    (0x36, 4)
+                } else if left >= 2 {
+                    (0x3B, 2)
+                } else {
+                    (0x3A, 1)
+                };
+                let zero = if step == 8 { self.graph.i64(0) } else { self.graph.i32(0) };
+                self.graph.store(store, 0, to, offset, zero);
+                offset += step;
+            }
+            return;
+        }
+        let to = self.whole(to);
+        let (zero, size) = (self.graph.i32(0), self.graph.i32(size as i32));
+        self.graph.push(Stmt::Bulk(0xFC000B, [to, zero, size]));
+        self.graph.wrote();
+    }
+
+    /// The address as one value.
+    fn whole(&mut self, address: Address) -> NodeId {
+        let constant = self.graph.i32(address.constant as i32);
+        self.graph.op2(0x6A, ValType::I32, address.base, constant)
+    }
+
+    /// Where a place is, in 64 bits, its type, and whether it may be unaligned.
+    fn place(&mut self, place: &Place<'_>) -> Outcome<(NodeId, ShapeId, bool)> {
+        let mut pointer = self.part(place.pointer)?;
+        let mut shape = self.shape(place.ty)?;
+        let mut is_unaligned = false;
+        for projection in place.projections.clone() {
+            match projection {
+                Projection::Further(by) => {
+                    let size = self.layouts.layout(shape).size();
+                    pointer = self.moved(pointer, by, size)?;
+                }
+                Projection::Element(index) => {
+                    let Some(element) = self.layouts.element(shape) else {
+                        return Err(String::from("a place has no elements"));
+                    };
+                    shape = element;
+                    let size = self.layouts.layout(shape).size();
+                    pointer = self.moved(pointer, index, size)?;
+                }
+                Projection::Field(variant, index) => {
+                    let (at, field) = self.field(shape, variant, index)?;
+                    let at = self.graph.i64(at as i64);
+                    pointer = self.graph.op2(0x7C, ValType::I64, pointer, at);
+                    shape = field;
+                }
+                Projection::Unaligned => is_unaligned = true,
+            }
+        }
+        Ok((pointer, shape, is_unaligned))
+    }
+
+    fn field(&self, shape: ShapeId, variant: u32, index: u32) -> Outcome<(u64, ShapeId)> {
+        if let Some(it) = self.layouts.find_shape(shape)
+            && let Some(at) = it.offset(variant, index as u64)
+            && let Some(field) = self.layouts.field(shape, variant, index as u64)
+        {
+            return Ok((at, field));
+        }
+        Err(format!("a type has no known field {index} in its variant {variant}"))
+    }
+
+    fn moved(&mut self, pointer: NodeId, by: Operand, size: u64) -> Outcome<NodeId> {
+        let by = self.part(by)?;
+        let size = self.graph.i64(size as i64);
+        let bytes = self.graph.op2(0x7E, ValType::I64, by, size);
+        Ok(self.graph.op2(0x7C, ValType::I64, pointer, bytes))
+    }
+
+    // Statements.
+
+    fn body(&mut self, body: Body<'_>) -> Outcome<bool> {
+        for statement in body {
+            let (depth, targets) = (self.graph.depth(), self.targets.len());
+            match self.statement(&statement) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(error) => {
+                    let Some(traps) = &mut self.traps else {
+                        return Err(error);
+                    };
+                    traps.push(error);
+                    while self.graph.depth() > depth {
+                        self.graph.close();
+                    }
+                    self.targets.truncate(targets);
+                    self.graph.push(Stmt::Unreachable);
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn region(&mut self, body: Body<'_>, is_loop: bool, effects: &Effects) -> Outcome<(Region, bool)> {
+        self.graph.open(is_loop);
+        let sets = self.slots_of(effects);
+        let writes = self.writes(effects);
+        if is_loop {
+            self.graph.merge(&sets, writes);
+        }
+        let goes_on = self.body(body)?;
+        Ok((Region { stmts: self.graph.close(), sets, writes }, goes_on))
+    }
+
+    fn label(&mut self) -> u32 {
+        self.last_label += 1;
+        self.last_label
+    }
+
+    /// Whether the next statement can be reached.
+    fn statement(&mut self, statement: &Statement<'_>) -> Outcome<bool> {
+        match statement {
+            Statement::Assign(local, value) => {
+                let ty = self.types[*local as usize];
+                let value = self.rvalue(ty, value)?;
+                self.set(*local, value)?;
+            }
+            Statement::Store(place, operand) => {
+                let (pointer, shape, is_unaligned) = self.place(place)?;
+                let address = self.graph.address(pointer);
+                let value = self.value(*operand)?;
+                self.store_shape(address, shape, &value, is_unaligned)?;
+            }
+            Statement::Vector(local, op) => {
+                let ty = self.types[*local as usize];
+                let value = self.vector(ty, op)?;
+                self.set(*local, value)?;
+            }
+            Statement::Bulk(local, op, operands) => {
+                let value = self.bulk(*op, operands)?;
+                self.set(*local, Value::Parts(value))?;
+            }
+            Statement::Call(local, function, operands) => {
+                let ty = self.types[*local as usize];
+                let (known, pointer) = self.callee(function)?;
+                if let Some(id) = known
+                    && let Some(foreign) = self.queue.foreign.get(&id.to_bits())
+                {
+                    let foreign = foreign.clone();
+                    let name = if foreign.calls_pointer { None } else { Some(foreign.name.as_str()) };
+                    let parts = self.foreign_call(name, operands, ty)?;
+                    self.set(*local, Value::Parts(parts))?;
+                    return Ok(true);
+                }
+                let mut parts = Vec::new();
+                let results = self.leaves_of(ty)?;
+                let mut bytes = None;
+                if results.is_none() {
+                    let layout = self.layouts.layout(self.shape(ty)?);
+                    let offset = self.room(layout.size(), layout.align())?;
+                    let address = self.frame_address(offset);
+                    bytes = Some(address);
+                    parts.push(self.whole(address));
+                }
+                for operand in operands.clone() {
+                    match self.value(operand)? {
+                        Value::Parts(more) => parts.extend_from_slice(&more),
+                        Value::At(address) => parts.push(self.whole(address)),
+                    }
+                }
+                let mut tys = Vec::new();
+                for leaf in results.iter().flatten() {
+                    tys.push(leaf.part.val_type());
+                }
+                let callee = match (known, pointer) {
+                    (Some(id), _) => Callee::Direct(self.queue.index_of(id)),
+                    (None, Some(pointer)) => {
+                        let mut given = Vec::new();
+                        for part in &parts {
+                            given.push(self.graph.ty(*part));
+                        }
+                        Callee::Indirect(self.queue.signature(&given, &tys), pointer)
+                    }
+                    (None, None) => return Err(String::from("a call calls nothing")),
+                };
+                let value = match (results, bytes) {
+                    (Some(_), _) => Value::Parts(self.call(callee, parts, &tys)),
+                    (None, Some(address)) => {
+                        self.call(callee, parts, &[]);
+                        Value::At(address)
+                    }
+                    (None, None) => return Err(String::from("a call has no result")),
+                };
+                self.set(*local, value)?;
+            }
+            Statement::WithStorage(local, ty, inner) => {
+                let before = self.storage;
+                let layout = self.layouts.layout(self.shape(*ty)?);
+                let offset = self.room(layout.size(), layout.align())?;
+                let address = self.frame_address(offset);
+                let address = self.whole(address);
+                let pointer = self.graph.op1(0xAD, ValType::I64, address);
+                self.set(*local, Value::Parts(vec![pointer]))?;
+                let goes_on = self.body(inner.clone())?;
+                self.storage = before;
+                return Ok(goes_on);
+            }
+            Statement::Cond(test, yes, no) => {
+                let test = self.part(*test)?;
+                return self.branch(test, yes, no);
+            }
+            Statement::Switch(test, arms, otherwise) => {
+                self.value(*test)?;
+                let (mut left, mut last) = (Vec::new(), otherwise.clone());
+                for arm in arms.clone() {
+                    left.push(arm);
+                }
+                // One arm is left if none of the others is, and it takes those before it that do the same.
+                if is_unreachable(&last) && let Some(arm) = left.pop() {
+                    last = arm.body.clone();
+                    let level = only_level(&last);
+                    while level.is_some() && left.last().is_some_and(|arm| only_level(&arm.body) == level) {
+                        left.pop();
+                    }
+                }
+                if left.len() == 1 {
+                    let Some(is_key) = self.is_one_of(*test, &left[0].keys)? else {
+                        return self.body(last);
+                    };
+                    return self.branch(is_key, &left[0].body, &last);
+                }
+                let mut effects = Effects::of(last.clone());
+                for arm in &left {
+                    effects.body(arm.body.clone());
+                }
+                let label = self.label();
+                self.graph.open(false);
+                for arm in &left {
+                    let Some(is_key) = self.is_one_of(*test, &arm.keys)? else { continue };
+                    let own = Effects::of(arm.body.clone());
+                    let before = self.graph.state();
+                    self.graph.open(false);
+                    if self.body(arm.body.clone())? {
+                        self.graph.push(Stmt::Exit(label));
+                    }
+                    let yes = Region {
+                        stmts: self.graph.close(),
+                        sets: self.slots_of(&own),
+                        writes: self.writes(&own),
+                    };
+                    let no = Region { stmts: Vec::new(), sets: Vec::new(), writes: false };
+                    self.graph.push(Stmt::If(is_key, yes, no));
+                    // Whoever goes on hasn't been in the arm.
+                    self.graph.restore(&before);
+                }
+                self.body(last)?;
+                let (sets, writes) = (self.slots_of(&effects), self.writes(&effects));
+                let stmts = self.graph.close();
+                self.graph.push(Stmt::Block(label, Region { stmts, sets, writes }));
+                let sets = self.slots_of(&effects);
+                self.graph.merge(&sets, writes);
+            }
+            Statement::Block(inner) => {
+                let effects = Effects::of(inner.clone());
+                let label = self.label();
+                self.targets.push(label);
+                let before = self.graph.state();
+                let (region, _) = self.region(inner.clone(), false, &effects)?;
+                self.targets.pop();
+                let Some(region) = self.as_choice(label, region, &before) else {
+                    return Ok(true);
+                };
+                let (sets, writes) = (region.sets.clone(), region.writes);
+                self.graph.push(Stmt::Block(label, region));
+                self.graph.merge(&sets, writes);
+            }
+            Statement::Loop(inner) => {
+                let effects = Effects::of(inner.clone());
+                let label = self.label();
+                self.targets.push(label);
+                let (region, _) = self.region(inner.clone(), true, &effects)?;
+                self.targets.pop();
+                self.graph.push(Stmt::Loop(label, region));
+                return Ok(false);
+            }
+            Statement::Exit(levels) => {
+                let level = *levels as usize;
+                if level >= self.targets.len() {
+                    return Err(String::from("a jump leaves the function"));
+                }
+                let target = self.targets[self.targets.len() - 1 - level];
+                self.graph.push(Stmt::Exit(target));
+                return Ok(false);
+            }
+            Statement::Return(operand) => {
+                let value = self.value(*operand)?;
+                match (self.result_slot, value) {
+                    (Some(slot), value) => {
+                        let base = self.graph.read(slot);
+                        self.store_value(Address { base, constant: 0 }, self.result, &value)?;
+                        self.graph.push(Stmt::Return(Vec::new()));
+                    }
+                    (None, Value::Parts(parts)) => self.graph.push(Stmt::Return(parts)),
+                    (None, Value::At(_)) => return Err(String::from("a value has two forms")),
+                }
+                return Ok(false);
+            }
+            Statement::Abort(_) | Statement::Unreachable => {
+                self.graph.push(Stmt::Unreachable);
+                return Ok(false);
+            }
+            other => return unsupported(format!("{other:?}")),
+        }
+        Ok(true)
+    }
+
+    /// Whether the integer is one of these, or none if it is known not to be.
+    fn is_one_of(&mut self, test: Operand, keys: &List<'_, u128>) -> Outcome<Option<NodeId>> {
+        let mut found: Option<NodeId> = None;
+        for key in keys.clone() {
+            let same = self.is_key(test, key)?;
+            if self.graph.known(same) == Some(0) {
+                continue;
+            }
+            found = match found {
+                Some(before) => Some(self.graph.op2(0x72, ValType::I32, before, same)),
+                None => Some(same),
+            };
+        }
+        Ok(found)
+    }
+
+    fn branch(&mut self, test: NodeId, yes: &Body<'_>, no: &Body<'_>) -> Outcome<bool> {
+        if let Some(test) = self.graph.known(test) {
+            return self.body(if test != 0 { yes.clone() } else { no.clone() });
+        }
+        let (yes_effects, no_effects) = (Effects::of(yes.clone()), Effects::of(no.clone()));
+        let before = self.graph.state();
+        let (yes, yes_goes_on) = self.region(yes.clone(), false, &yes_effects)?;
+        self.graph.restore(&before);
+        let (no, no_goes_on) = self.region(no.clone(), false, &no_effects)?;
+        self.graph.restore(&before);
+        self.join(test, yes, no, yes_goes_on, no_goes_on);
+        Ok(yes_goes_on || no_goes_on)
+    }
+
+    /// Ends a condition. If all it does is to pick a value, that is one instruction.
+    fn join(
+        &mut self,
+        test: NodeId,
+        yes: Region,
+        no: Region,
+        yes_goes_on: bool,
+        no_goes_on: bool,
+    ) {
+        if self.graph.options.selects
+            && let Some((slot, a)) = self.only_picks(&yes)
+            && let Some((other, b)) = self.only_picks(&no)
+            && slot == other
+        {
+            for region in [yes, no] {
+                for stmt in region.stmts {
+                    if let Stmt::Let(id) = &stmt {
+                        self.graph.adopt(*id);
+                    }
+                }
+            }
+            let value = self.graph.select(a, b, test);
+            self.graph.set(vec![(slot, value)]);
+            return;
+        }
+        if yes_goes_on
+            && no_goes_on
+            && let Some(a) = self.picks(&yes.stmts)
+            && let Some(b) = self.picks(&no.stmts)
+        {
+            self.choose(test, yes.stmts, no.stmts, &a, &b);
+            return;
+        }
+        // What a side does counts only if it goes on.
+        let writes = yes.writes && yes_goes_on || no.writes && no_goes_on;
+        let mut sets = Vec::new();
+        if yes_goes_on {
+            sets.extend_from_slice(&yes.sets);
+        }
+        if no_goes_on {
+            sets.extend_from_slice(&no.sets);
+        }
+        self.graph.push(Stmt::If(test, yes, no));
+        self.graph.merge(&sets, writes);
+    }
+
+    /// The slots that the statements set, if those are integers and nothing else happens but a little arithmetic.
+    /// Then it is quicker to do both sides of a branch, since nobody has to guess.
+    fn picks(&self, stmts: &[Stmt]) -> Option<Vec<(u32, NodeId)>> {
+        let (mut found, mut count): (Vec<(u32, NodeId)>, u32) = (Vec::new(), 0);
+        if !self.graph.options.shares {
+            return None;
+        }
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let(id) if self.graph.is_harmless(*id) && is_integer(self.graph.ty(*id)) => count += 1,
+                Stmt::Set(sets) => {
+                    for (slot, value) in sets {
+                        if !is_integer(self.graph.ty(*value)) {
+                            return None;
+                        }
+                        found.retain(|it| it.0 != *slot);
+                        found.push((*slot, *value));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if count <= MOST_BOTH && found.len() <= MOST_BOTH as usize { Some(found) } else { None }
+    }
+
+    /// Does both sides, and then sets each slot to what the right one has.
+    fn choose(&mut self, test: NodeId, yes: Vec<Stmt>, no: Vec<Stmt>, a: &[(u32, NodeId)], b: &[(u32, NodeId)]) {
+        for stmts in [yes, no] {
+            for stmt in stmts {
+                if let Stmt::Let(id) = &stmt {
+                    self.graph.adopt(*id);
+                }
+            }
+        }
+        let mut sets = Vec::new();
+        for (slot, value) in a {
+            let other = match b.iter().find(|it| it.0 == *slot) {
+                Some((_, other)) => *other,
+                None => self.graph.read(*slot),
+            };
+            sets.push((*slot, self.graph.select(*value, other, test)));
+        }
+        for (slot, value) in b {
+            if !a.iter().any(|it| it.0 == *slot) {
+                let other = self.graph.read(*slot);
+                sets.push((*slot, self.graph.select(other, *value, test)));
+            }
+        }
+        if !sets.is_empty() {
+            self.graph.set(sets);
+        }
+    }
+
+    /// A comparison often ends as a block in a block: the inner one is left if a test fails, sets something, and leaves the outer
+    /// one, which else sets something different. If that is all, it is a choice, and the block is gone.
+    fn as_choice(&mut self, label: u32, mut region: Region, before: &(Vec<Slot>, u32)) -> Option<Region> {
+        let Some(at) = region.stmts.iter().position(|it| matches!(it, Stmt::Block(_, _))) else {
+            return Some(region);
+        };
+        let is_choice = {
+            let Stmt::Block(inner_label, inner) = &region.stmts[at] else {
+                return Some(region);
+            };
+            let all = inner.stmts.as_slice();
+            let branch = all.iter().position(|it| matches!(it, Stmt::If(_, _, _)));
+            match (branch, all.last()) {
+                (Some(branch), Some(Stmt::Exit(end))) if *end == label && branch + 1 < all.len() => {
+                    exits_by(&all[branch], *inner_label)
+                        && self.picks(&all[branch + 1..all.len() - 1]).is_some()
+                        && self.picks(&region.stmts[at + 1..]).is_some()
+                        && all[..branch].iter().all(|it| is_plain(it))
+                        && region.stmts[..at].iter().all(|it| is_plain(it))
+                }
+                _ => false,
+            }
+        };
+        if !is_choice {
+            return Some(region);
+        }
+        self.graph.restore(before);
+        let mut later = region.stmts.split_off(at + 1);
+        let Some(Stmt::Block(_, inner)) = region.stmts.pop() else {
+            return Some(region);
+        };
+        let mut sooner = inner.stmts;
+        for stmt in region.stmts {
+            self.take_over(stmt);
+        }
+        sooner.pop();
+        let mut test = None;
+        let mut rest = Vec::new();
+        for stmt in sooner {
+            match stmt {
+                Stmt::If(it, yes, _) if test.is_none() => {
+                    test = Some((it, !yes.stmts.is_empty()));
+                }
+                stmt if test.is_none() => self.take_over(stmt),
+                stmt => rest.push(stmt),
+            }
+        }
+        if let Some((test, leaves)) = test {
+            let (a, b) = (self.picks(&later).unwrap_or(Vec::new()), self.picks(&rest).unwrap_or(Vec::new()));
+            if leaves {
+                self.choose(test, later, rest, &a, &b);
+            } else {
+                self.choose(test, rest, later, &b, &a);
+            }
+        }
+        None
+    }
+
+    /// Puts a statement here from a region that has ended.
+    fn take_over(&mut self, stmt: Stmt) {
+        if let Stmt::Let(id) = &stmt {
+            self.graph.adopt(*id);
+        } else {
+            self.graph.push(stmt);
+        }
+    }
+
+    /// The one slot that the region sets, if it does little else and can't trap.
+    fn only_picks(&self, region: &Region) -> Option<(u32, NodeId)> {
+        if region.stmts.len() > 4 {
+            return None;
+        }
+        let mut found = None;
+        for stmt in &region.stmts {
+            match stmt {
+                Stmt::Let(id) if found.is_none() && self.graph.is_harmless(*id) => {}
+                Stmt::Set(sets) if found.is_none() && sets.len() == 1 => found = Some(sets[0]),
+                _ => return None,
+            }
+        }
+        found
+    }
+
+    pub(crate) fn call(&mut self, callee: Callee, operands: Vec<NodeId>, tys: &[ValType]) -> Vec<NodeId> {
+        let mut results = Vec::new();
+        for ty in tys {
+            results.push(self.graph.slot(*ty));
+        }
+        if let Callee::Indirect(_, _) = callee {
+            self.queue.calls_pointers = true;
+        }
+        self.makes_calls = true;
+        match callee {
+            Callee::Direct(function) => self.calls.push(function),
+            Callee::Indirect(_, _) => self.calls_unknown = true,
+            Callee::Grow => {}
+        }
+        self.graph.push(Stmt::Call { callee, operands, results: results.clone() });
+        self.graph.wrote();
+        let mut out = Vec::new();
+        for slot in results {
+            self.graph.forget(slot);
+            out.push(self.graph.read(slot));
+        }
+        out
+    }
+
+    /// Calls one of the few functions of our own library.
+    pub(crate) fn helper(&mut self, name: &str, operands: Vec<NodeId>, ty: ValType) -> NodeId {
+        self.helpers(name, operands, &[ty])[0]
+    }
+
+    /// The same for one with several results.
+    pub(crate) fn helpers(&mut self, name: &str, operands: Vec<NodeId>, tys: &[ValType]) -> Vec<NodeId> {
+        let function = self.queue.index_of(base::ItemId::root("rtlib").child(name));
+        self.call(Callee::Direct(function), operands, tys)
+    }
+
+    fn bulk(&mut self, op: BulkOp, operands: &List<'_, Operand>) -> Outcome<Vec<NodeId>> {
+        let mut parts = Vec::new();
+        for operand in operands.clone() {
+            parts.push(self.part(operand)?);
+        }
+        if parts.len() != 3 {
+            return Err(String::from("a bulk operation needs three operands"));
+        }
+        let code = match op {
+            BulkOp::CopyBytes | BulkOp::CopyNonoverlapping => {
+                parts[1] = self.graph.op1(0xA7, ValType::I32, parts[1]);
+                0xFC000A
+            }
+            BulkOp::FillBytes => 0xFC000B,
+            BulkOp::CompareBytes => return Ok(vec![self.helper("compare", parts, ValType::I32)]),
+        };
+        let to = self.graph.op1(0xA7, ValType::I32, parts[0]);
+        if code == 0xFC000A
+            && let Some(size) = self.graph.known(parts[2])
+            && size <= 64
+        {
+            self.copy(Address { base: to, constant: 0 }, Address { base: parts[1], constant: 0 }, size as u32);
+            return Ok(Vec::new());
+        }
+        let size = self.graph.op1(0xA7, ValType::I32, parts[2]);
+        self.graph.push(Stmt::Bulk(code, [to, parts[1], size]));
+        self.graph.wrote();
+        Ok(Vec::new())
+    }
+
+    // Values.
+
+    pub(crate) fn rvalue(&mut self, target: Ty, value: &Rvalue<'_>) -> Outcome<Value> {
+        if let Some(value) = self.long_rvalue(value)? {
+            return Ok(value);
+        }
+        let one = match value {
+            Rvalue::Operand(operand) => return self.value(*operand),
+            Rvalue::Unary(op, ty, a) => {
+                let ty = self.scalar_type(*ty)?;
+                let a = self.part(*a)?;
+                self.unary(*op, ty, a)?
+            }
+            Rvalue::Binary(op, ty, a, b) => {
+                let ty = self.scalar_type(*ty)?;
+                let count = self.type_of(*b)?;
+                let (a, b) = (self.part(*a)?, self.part(*b)?);
+                self.binary(*op, ty, a, b, count)?
+            }
+            Rvalue::Cast(from, to, a)
+            | Rvalue::TruncatingCast(from, to, a)
+            | Rvalue::RoundingCast(_, from, to, a) => {
+                let a = self.part(*a)?;
+                self.cast(*from, *to, a)?
+            }
+            Rvalue::SaturatingCast(from, to, a) => {
+                let a = self.part(*a)?;
+                self.saturate(*from, *to, a)?
+            }
+            Rvalue::BitCast(from, to, a) => {
+                let a = self.part(*a)?;
+                self.bit_cast(*from, *to, a)?
+            }
+            // Wasm's floats always have bits.
+            Rvalue::ChooseBits(_, a) => self.part(*a)?,
+            Rvalue::Construct(ty, variant, operands) => {
+                return self.construct(*ty, *variant, operands);
+            }
+            Rvalue::Extract(a, variant, index) => return self.extract(*a, *variant, *index),
+            Rvalue::VariantOf(a) => {
+                let ty = self.type_of(*a)?;
+                let shape = self.shape(ty)?;
+                let value = self.value(*a)?;
+                if !self.is_choice(shape) && matches!(value, Value::Parts(_)) {
+                    self.graph.i32(0)
+                } else {
+                    self.variant_of(&value, shape, target)?
+                }
+            }
+            Rvalue::VariantAt(place) => {
+                let (pointer, shape, _) = self.place(place)?;
+                let address = self.graph.address(pointer);
+                self.variant_of(&Value::At(address), shape, target)?
+            }
+            Rvalue::Load(place) => {
+                let (pointer, shape, is_unaligned) = self.place(place)?;
+                let address = self.graph.address(pointer);
+                return self.load_shape(address, shape, is_unaligned);
+            }
+            Rvalue::AddressOf(place) => self.place(place)?.0,
+            Rvalue::SizeOf(ty) => {
+                let size = self.layouts.layout(self.shape(*ty)?).size();
+                self.graph.i64(size as i64)
+            }
+            Rvalue::AlignOf(ty) => {
+                let align = self.layouts.layout(self.shape(*ty)?).align();
+                self.graph.i64(align as i64)
+            }
+            Rvalue::StaticPointer(id) | Rvalue::ThreadLocalPointer(id) => {
+                let address = self.queue.pointer_to(*id, self.items)?;
+                self.graph.i64(address as i64)
+            }
+            Rvalue::FunctionPointer(function) => match self.callee(function)? {
+                (Some(id), _) => {
+                    let entry = self.queue.entry(id, false);
+                    self.graph.i64(entry as i64)
+                }
+                (None, Some(pointer)) => self.graph.op1(0xAD, ValType::I64, pointer),
+                (None, None) => return Err(String::from("a function pointer leads nowhere")),
+            },
+            Rvalue::CFunctionPointer(id) => {
+                let entry = self.queue.entry(*id, true);
+                self.graph.i64(entry as i64)
+            }
+            Rvalue::TablePointer(term) => {
+                let table = self.table(GenericArg::Known(*term))?;
+                self.graph.op1(0xAD, ValType::I64, table)
+            }
+            Rvalue::SizeFrom(it) => {
+                let table = self.table(*it)?;
+                let size = self.table_word(table, 0);
+                self.graph.op1(0xAD, ValType::I64, size)
+            }
+            Rvalue::AlignFrom(it) => {
+                let table = self.table(*it)?;
+                let align = self.table_word(table, 4);
+                self.graph.op1(0xAD, ValType::I64, align)
+            }
+            Rvalue::ConstValue(term) => {
+                let it = self.concrete(*term)?;
+                let (Some(View::Const(number)), Scalar::Int(ty)) =
+                    (self.queue.types.try_view(it), self.scalar_type(target)?)
+                else {
+                    return Err(String::from("a constant isn't a number"));
+                };
+                self.int(ty, number)
+            }
+            Rvalue::IsSame(a, b) => {
+                let (a, b) = (self.table(*a)?, self.table(*b)?);
+                self.graph.op2(0x46, ValType::I32, a, b)
+            }
+            Rvalue::Intrinsic(intrinsic, operands) => {
+                return self.intrinsic(target, intrinsic, operands);
+            }
+            other => return unsupported(format!("{other:?}")),
+        };
+        Ok(Value::Parts(vec![one]))
+    }
+
+    fn construct(&mut self, ty: Ty, variant: u32, operands: &List<'_, Operand>) -> Outcome<Value> {
+        let shape = self.shape(ty)?;
+        if self.is_choice(shape) && let Some(all) = leaves(self.layouts, shape) {
+            return self.construct_choice(shape, &all, variant, operands);
+        }
+        if leaves(self.layouts, shape).is_some() {
+            let mut parts = Vec::new();
+            for operand in operands.clone() {
+                let Value::Parts(more) = self.value(operand)? else {
+                    return Err(String::from("a value has two forms"));
+                };
+                parts.extend_from_slice(&more);
+            }
+            return Ok(Value::Parts(parts));
+        }
+        let address = self.scratch(shape)?;
+        if let Kind::Array(_) = self.layouts.kind(shape) {
+            let Some(element) = self.layouts.element(shape) else {
+                return Err(String::from("an array has no elements"));
+            };
+            let size = self.layouts.layout(element).size() as u32;
+            for (index, operand) in operands.clone().enumerate() {
+                let value = self.value(operand)?;
+                let at = Address { base: address.base, constant: address.constant + index as u32 * size };
+                self.store_shape(at, element, &value, false)?;
+            }
+            return Ok(Value::At(address));
+        }
+        for (index, operand) in operands.clone().enumerate() {
+            let value = self.value(operand)?;
+            let (at, field) = self.field(shape, variant, index as u32)?;
+            let at = Address { base: address.base, constant: address.constant + at as u32 };
+            self.store_shape(at, field, &value, false)?;
+        }
+        let Some(it) = self.layouts.find_shape(shape) else {
+            return Err(String::from("a type has no shape"));
+        };
+        if let Some(number) = it.tag_of_variant(variant) {
+            let (part, at) = tag_part(it.tag().size(), it.tag().offset())?;
+            let number = match part {
+                Part::Int(ty) => self.int(ty, number),
+                _ => return Err(String::from("a tag isn't a number")),
+            };
+            self.graph.store(part.store(), part.align(), address, at, number);
+        }
+        Ok(Value::At(address))
+    }
+
+    fn is_choice(&self, shape: ShapeId) -> bool {
+        match self.layouts.kind(shape) {
+            Kind::Instance => self.layouts.find_shape(shape).is_some_and(|it| it.variant_count() != 1),
+            _ => false,
+        }
+    }
+
+    /// The parts of a variant, with zeros where only others have one.
+    fn construct_choice(
+        &mut self,
+        shape: ShapeId,
+        all: &[Leaf],
+        variant: u32,
+        operands: &List<'_, Operand>,
+    ) -> Outcome<Value> {
+        let mut parts: Vec<Option<NodeId>> = Vec::new();
+        parts.resize(all.len(), None);
+        for (index, operand) in operands.clone().enumerate() {
+            let Value::Parts(own) = self.value(operand)? else {
+                return Err(String::from("a value has two forms"));
+            };
+            for (part, (place, from)) in own.iter().zip(self.places(shape, all, variant, index as u32)?) {
+                parts[place] = Some(self.fit(from, all[place].part, *part));
+            }
+        }
+        if let Some(it) = self.layouts.find_shape(shape)
+            && let Some(number) = it.tag_of_variant(variant)
+        {
+            let (tag, at) = tag_part(it.tag().size(), it.tag().offset())?;
+            let Part::Int(ty) = tag else {
+                return Err(String::from("a tag isn't a number"));
+            };
+            let number = self.int(ty, number);
+            for (place, leaf) in all.iter().enumerate() {
+                if leaf.offset == at {
+                    parts[place] = Some(self.fit(tag, leaf.part, number));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (place, part) in parts.iter().enumerate() {
+            out.push(match part {
+                Some(part) => *part,
+                None => self.graph.constant(all[place].part.val_type(), 0, 0),
+            });
+        }
+        Ok(Value::Parts(out))
+    }
+
+    /// Which of the value's parts a variant's field has, and the forms that they have there.
+    fn places(&self, shape: ShapeId, all: &[Leaf], variant: u32, index: u32) -> Outcome<Vec<(usize, Part)>> {
+        let (at, field) = self.field(shape, variant, index)?;
+        let mut out = Vec::new();
+        for leaf in leaves(self.layouts, field).unwrap_or(Vec::new()) {
+            let offset = leaf.offset + at as u32;
+            let Some(place) = all.iter().position(|it| it.offset == offset) else {
+                return Err(String::from("a variant has a part that its type hasn't"));
+            };
+            out.push((place, leaf.part));
+        }
+        Ok(out)
+    }
+
+    /// The same bytes in another form of the same size.
+    fn fit(&mut self, from: Part, to: Part, a: NodeId) -> NodeId {
+        match (from, to) {
+            (Part::Int(from), Part::Int(to)) => self.convert(from, to, a),
+            (Part::F32, Part::Int(_)) => self.graph.op1(0xBC, ValType::I32, a),
+            (Part::F64, Part::Int(_)) => self.graph.op1(0xBD, ValType::I64, a),
+            (Part::Int(_), Part::F32) => self.graph.op1(0xBE, ValType::F32, a),
+            (Part::Int(_), Part::F64) => self.graph.op1(0xBF, ValType::F64, a),
+            _ => a,
+        }
+    }
+
+    /// Room for a value that is made in parts. Each one has its own, so that no other changes it.
+    pub(crate) fn scratch(&mut self, shape: ShapeId) -> Outcome<Address> {
+        let layout = self.layouts.layout(shape);
+        let offset = self.room(layout.size(), layout.align())?;
+        Ok(self.frame_address(offset))
+    }
+
+    fn extract(&mut self, a: Operand, variant: u32, index: u32) -> Outcome<Value> {
+        let shape = self.shape(self.type_of(a)?)?;
+        let value = self.value(a)?;
+        if let Kind::Array(_) | Kind::Simd(_) = self.layouts.kind(shape) {
+            let Some(element) = self.layouts.element(shape) else {
+                return Err(String::from("an array has no elements"));
+            };
+            return match value {
+                Value::At(address) => {
+                    let at = index * self.layouts.layout(element).size() as u32;
+                    let at = Address { base: address.base, constant: address.constant.wrapping_add(at) };
+                    self.load_shape(at, element, false)
+                }
+                Value::Parts(parts) => {
+                    let Some(own) = leaves(self.layouts, element) else {
+                        return Err(String::from("a value has two forms"));
+                    };
+                    let start = index as usize * own.len();
+                    Ok(Value::Parts(parts[start..start + own.len()].to_vec()))
+                }
+            };
+        }
+        match value {
+            Value::At(address) => {
+                let (at, field) = self.field(shape, variant, index)?;
+                let constant = address.constant.wrapping_add(at as u32);
+                self.load_shape(Address { base: address.base, constant }, field, false)
+            }
+            Value::Parts(parts) if self.is_choice(shape) => {
+                let all = leaves(self.layouts, shape).unwrap_or(Vec::new());
+                let mut own = Vec::new();
+                for (place, to) in self.places(shape, &all, variant, index)? {
+                    own.push(self.fit(all[place].part, to, parts[place]));
+                }
+                Ok(Value::Parts(own))
+            }
+            Value::Parts(parts) => {
+                let mut start = 0;
+                for before in 0..index {
+                    let (_, field) = self.field(shape, 0, before)?;
+                    start += leaves(self.layouts, field).map_or(0, |it| it.len());
+                }
+                let (_, field) = self.field(shape, 0, index)?;
+                let count = leaves(self.layouts, field).map_or(0, |it| it.len());
+                Ok(Value::Parts(parts[start..start + count].to_vec()))
+            }
+        }
+    }
+
+    fn variant_of(&mut self, value: &Value, shape: ShapeId, target: Ty) -> Outcome<NodeId> {
+        let Some(it) = self.layouts.find_shape(shape) else {
+            return Err(String::from("a type has no variants"));
+        };
+        let Scalar::Int(own) = self.scalar_type(target)? else {
+            return Err(String::from("a variant isn't a number"));
+        };
+        let count = it.variant_count();
+        let untagged = it.untagged();
+        if it.tag().size() == 0 {
+            return Ok(self.int(own, untagged.unwrap_or(0) as u64));
+        }
+        let (part, at) = tag_part(it.tag().size(), it.tag().offset())?;
+        let Part::Int(tag) = part else {
+            return Err(String::from("a tag isn't a number"));
+        };
+        let number = match value {
+            Value::At(address) => self.graph.load(part.load(), part.align(), part.val_type(), *address, at),
+            Value::Parts(parts) => {
+                let all = leaves(self.layouts, shape).unwrap_or(Vec::new());
+                let Some(place) = all.iter().position(|it| it.offset == at) else {
+                    return Err(String::from("a value has no tag"));
+                };
+                self.fit(all[place].part, part, parts[place])
+            }
+        };
+        let mut is_same = untagged.is_none();
+        for variant in 0..count {
+            if it.tag_of_variant(variant) != Some(variant as u64) {
+                is_same = false;
+            }
+        }
+        if is_same {
+            return Ok(self.convert(tag, own, number));
+        }
+        let mut found = self.int(own, untagged.unwrap_or(0) as u64);
+        for variant in 0..count {
+            let Some(key) = it.tag_of_variant(variant) else { continue };
+            let key = self.int(tag, key);
+            let same = self.either(tag, 0x46, 0x51);
+            let test = self.graph.op2(same, ValType::I32, number, key);
+            let variant = self.int(own, variant as u64);
+            found = self.graph.select(variant, found, test);
+        }
+        Ok(found)
+    }
+
+    fn intrinsic(
+        &mut self,
+        target: Ty,
+        intrinsic: &Intrinsic<'_>,
+        operands: &List<'_, Operand>,
+    ) -> Outcome<Value> {
+        let mut own = Vec::new();
+        for operand in operands.clone() {
+            own.push(operand);
+        }
+        let one = match intrinsic {
+            Intrinsic::BlackBox(_) => return self.value(own[0]),
+            Intrinsic::Select(_) => {
+                let test = self.part(own[0])?;
+                match (self.value(own[1])?, self.value(own[2])?) {
+                    (Value::Parts(a), Value::Parts(b)) => {
+                        let mut parts = Vec::new();
+                        for index in 0..a.len() {
+                            parts.push(self.graph.select(a[index], b[index], test));
+                        }
+                        return Ok(Value::Parts(parts));
+                    }
+                    (Value::At(a), Value::At(b)) => {
+                        let (a, b) = (self.whole(a), self.whole(b));
+                        let base = self.graph.select(a, b, test);
+                        return Ok(Value::At(Address { base, constant: 0 }));
+                    }
+                    _ => return Err(String::from("a value has two forms")),
+                }
+            }
+            Intrinsic::Repeat(ty) => {
+                let shape = self.shape(*ty)?;
+                let Kind::Array(count) = self.layouts.kind(shape) else {
+                    return Err(String::from("only an array repeats a value"));
+                };
+                let value = self.value(own[0])?;
+                if leaves(self.layouts, shape).is_some() {
+                    let Value::Parts(one) = value else {
+                        return Err(String::from("a value has two forms"));
+                    };
+                    let mut parts = Vec::new();
+                    for _ in 0..count {
+                        parts.extend_from_slice(&one);
+                    }
+                    return Ok(Value::Parts(parts));
+                }
+                return self.repeat(shape, count, &value);
+            }
+            Intrinsic::Transmute(from, to) => {
+                let value = self.value(own[0])?;
+                let (from, to) = (self.shape(*from)?, self.shape(*to)?);
+                if let (Some(old), Some(new), Value::Parts(_)) =
+                    (leaves(self.layouts, from), leaves(self.layouts, to), &value)
+                    && old == new
+                {
+                    return Ok(value);
+                }
+                if let Value::At(address) = value {
+                    return self.load_shape(address, to, true);
+                }
+                let room = self.scratch(from)?;
+                self.store_shape(room, from, &value, false)?;
+                return self.load_shape(room, to, true);
+            }
+            Intrinsic::Prefetch | Intrinsic::SpinLoop | Intrinsic::Fence => {
+                return Ok(Value::Parts(Vec::new()));
+            }
+            // The text stays where it is. `message` tells JavaScript, once the program has stopped.
+            Intrinsic::SystemCall(call) if call.name() == b"report" => {
+                let at = self.queue.statics.message() as i32;
+                let base = self.graph.i32(at);
+                for (index, operand) in own.iter().enumerate() {
+                    let word = self.part(*operand)?;
+                    let word = self.graph.op1(0xA7, ValType::I32, word);
+                    self.graph.store(0x36, 2, Address { base, constant: 0 }, index as u32 * 4, word);
+                }
+                self.graph.i64(0)
+            }
+            // The keys of a `RandomState`, by an import that fills this much memory with random bytes.
+            Intrinsic::SystemCall(call) if call.name() == b"getrandom" && own.len() == 3 => {
+                let mut words = Vec::new();
+                for operand in &own[..2] {
+                    let word = self.part(*operand)?;
+                    words.push(self.graph.op1(0xA7, ValType::I32, word));
+                }
+                let size = self.part(own[1])?;
+                let signature = self.queue.signature(&[ValType::I32; 2], &[]);
+                let random = Callee::Direct(self.queue.import("random", signature)?);
+                self.call(random, words, &[]);
+                size
+            }
+            // `println!` and the like, by an import of JavaScript that takes the file's number and the text.
+            Intrinsic::SystemCall(call) if call.name() == b"write" && own.len() == 3 => {
+                let mut words = Vec::new();
+                for operand in &own {
+                    let word = self.part(*operand)?;
+                    words.push(if self.graph.ty(word) == ValType::I64 {
+                        self.graph.op1(0xA7, ValType::I32, word)
+                    } else {
+                        word
+                    });
+                }
+                let signature = self.queue.signature(&[ValType::I32; 3], &[]);
+                let write = Callee::Direct(self.queue.import("write", signature)?);
+                self.call(write, words, &[]);
+                self.part(own[2])?
+            }
+            Intrinsic::MapPages => {
+                let size = self.part(own[0])?;
+                self.map_pages(size)
+            }
+            // Memory never shrinks.
+            Intrinsic::UnmapPages => return Ok(Value::Parts(Vec::new())),
+            // There is one thread, so an atomic operation is a plain one, and nobody sleeps.
+            Intrinsic::Wake => return Ok(Value::Parts(Vec::new())),
+            // Nobody could wake a program that goes to sleep because the number is still the same.
+            // It may also wake for no reason, which is what a sleep with an end does here.
+            Intrinsic::Wait if own.len() == 3 => return Ok(Value::Parts(Vec::new())),
+            Intrinsic::Wait => {
+                let pointer = self.part(own[0])?;
+                let address = self.graph.address(pointer);
+                let now = self.graph.load(0x28, 2, ValType::I32, address, 0);
+                let old = self.part(own[1])?;
+                let same = self.graph.op2(0x46, ValType::I32, now, old);
+                let yes = Region { stmts: vec![Stmt::Unreachable], sets: Vec::new(), writes: false };
+                let no = Region { stmts: Vec::new(), sets: Vec::new(), writes: false };
+                self.graph.push(Stmt::If(same, yes, no));
+                return Ok(Value::Parts(Vec::new()));
+            }
+            Intrinsic::AtomicLoad(_, ty) => {
+                let (address, part) = self.atomic(own[0], *ty)?;
+                self.graph.load(part.load(), part.align(), part.val_type(), address, 0)
+            }
+            Intrinsic::AtomicStore(_, ty) => {
+                let (address, part) = self.atomic(own[0], *ty)?;
+                let new = self.part(own[1])?;
+                self.graph.store(part.store(), part.align(), address, 0, new);
+                return Ok(Value::Parts(Vec::new()));
+            }
+            Intrinsic::Swap(_, ty) | Intrinsic::CompareExchange(_, ty) | Intrinsic::Fetch(_, _, ty) => {
+                let (address, part) = self.atomic(own[0], *ty)?;
+                let old = self.graph.load(part.load(), part.align(), part.val_type(), address, 0);
+                let given = self.part(own[1])?;
+                let new = match intrinsic {
+                    Intrinsic::CompareExchange(_, _) => {
+                        let same = if part.val_type() == ValType::I64 { 0x51 } else { 0x46 };
+                        let test = self.graph.op2(same, ValType::I32, old, given);
+                        let new = self.part(own[2])?;
+                        self.graph.select(new, old, test)
+                    }
+                    Intrinsic::Fetch(op, _, _) => {
+                        let (scalar, count) = (self.scalar_type(*ty)?, self.type_of(own[1])?);
+                        self.binary(*op, scalar, old, given, count)?
+                    }
+                    _ => given,
+                };
+                self.graph.store(part.store(), part.align(), address, 0, new);
+                old
+            }
+            Intrinsic::Offset => {
+                let (a, b) = (self.part(own[0])?, self.part(own[1])?);
+                self.graph.op2(0x7C, ValType::I64, a, b)
+            }
+            Intrinsic::Distance => {
+                let (a, b) = (self.part(own[0])?, self.part(own[1])?);
+                self.graph.op2(0x7D, ValType::I64, a, b)
+            }
+            Intrinsic::Addr
+            | Intrinsic::ExposeProvenance
+            | Intrinsic::WithExposedProvenance => self.part(own[0])?,
+            Intrinsic::WithAddr => self.part(own[1])?,
+            Intrinsic::Wide(op, _) => return self.wide_intrinsic(*op, &own),
+            other => return unsupported(format!("{other:?} (for a {target:?})")),
+        };
+        Ok(Value::Parts(vec![one]))
+    }
+
+    /// The address and the form of a value that an atomic operation changes.
+    fn atomic(&mut self, pointer: Operand, ty: Ty) -> Outcome<(Address, Part)> {
+        let Some(part @ Part::Int(_)) = part_of(ty) else {
+            return unsupported(format!("an atomic {ty:?}"));
+        };
+        let pointer = self.part(pointer)?;
+        Ok((self.graph.address(pointer), part))
+    }
+
+    /// The address of new pages, or null if there is no room.
+    fn map_pages(&mut self, size: NodeId) -> NodeId {
+        let (page, zero) = (self.graph.i64(16), self.graph.i64(0));
+        let last = self.graph.i64(0xFFFF);
+        let whole = self.graph.op2(0x88, ValType::I64, size, page);
+        let rest = self.graph.op2(0x83, ValType::I64, size, last);
+        let has_rest = self.graph.op2(0x52, ValType::I32, rest, zero);
+        let has_rest = self.graph.op1(0xAD, ValType::I64, has_rest);
+        let count = self.graph.op2(0x7C, ValType::I64, whole, has_rest);
+        // No memory has more than 2^16 pages, so this many are always refused.
+        let too_many = self.graph.i64(1 << 17);
+        let fits = self.graph.op2(0x54, ValType::I32, count, too_many);
+        let count = self.graph.select(count, too_many, fits);
+        let count = self.graph.op1(0xA7, ValType::I32, count);
+        let old = self.call(Callee::Grow, vec![count], &[ValType::I32])[0];
+        let minus_one = self.graph.i32(-1);
+        let is_refused = self.graph.op2(0x46, ValType::I32, old, minus_one);
+        let start = self.graph.op1(0xAD, ValType::I64, old);
+        let start = self.graph.op2(0x86, ValType::I64, start, page);
+        self.graph.select(zero, start, is_refused)
+    }
+
+    /// Fills an array in the frame, by a loop.
+    fn repeat(&mut self, shape: ShapeId, count: u64, value: &Value) -> Outcome<Value> {
+        let room = self.scratch(shape)?;
+        let Some(element) = self.layouts.element(shape) else {
+            return Err(String::from("an array has no elements"));
+        };
+        let size = self.layouts.layout(element).size() as u32;
+        let total = self.layouts.layout(shape).size() as u32;
+        if let Value::Parts(parts) = value {
+            let mut are_zero = true;
+            for part in parts {
+                let node = self.graph.node(*part);
+                if node.kind != crate::graph::Kind::Const || node.low != 0 || node.high != 0 {
+                    are_zero = false;
+                }
+            }
+            if are_zero {
+                self.clear(room, total);
+                return Ok(Value::At(room));
+            }
+        }
+        if count == 0 {
+            return Ok(Value::At(room));
+        }
+        let to = self.whole(room);
+        let slot = self.graph.slot(ValType::I32);
+        let zero = self.graph.i32(0);
+        self.graph.set(vec![(slot, zero)]);
+        let label = self.label();
+        let done = self.label();
+        self.graph.open(false);
+        self.graph.open(true);
+        self.graph.merge(&[slot], true);
+        let at = self.graph.read(slot);
+        let base = self.graph.op2(0x6A, ValType::I32, to, at);
+        self.store_shape(Address { base, constant: 0 }, element, value, false)?;
+        let step = self.graph.i32(size as i32);
+        let next = self.graph.op2(0x6A, ValType::I32, at, step);
+        self.graph.set(vec![(slot, next)]);
+        let end = self.graph.i32(total as i32);
+        let is_done = self.graph.op2(0x4F, ValType::I32, next, end);
+        let yes = Region { stmts: vec![Stmt::Exit(done)], sets: Vec::new(), writes: false };
+        let no = Region { stmts: Vec::new(), sets: Vec::new(), writes: false };
+        self.graph.push(Stmt::If(is_done, yes, no));
+        let inner = Region { stmts: self.graph.close(), sets: vec![slot], writes: true };
+        self.graph.push(Stmt::Loop(label, inner));
+        let outer = Region { stmts: self.graph.close(), sets: vec![slot], writes: true };
+        self.graph.push(Stmt::Block(done, outer));
+        self.graph.merge(&[slot], true);
+        Ok(Value::At(room))
+    }
+
+    pub(crate) fn wide(&mut self, op: WideOp, ty: Int, a: NodeId, b: NodeId) -> Outcome<Value> {
+        let code = match op {
+            WideOp::OverflowingAdd => 0,
+            WideOp::OverflowingSub => 1,
+            WideOp::OverflowingMul => 2,
+            _ => return unsupported(format!("{op:?}")),
+        };
+        if !ty.is_wide() {
+            // The exact number fits in 64 bits.
+            let extend = if ty.signed { 0xAC } else { 0xAD };
+            let (x, y) = (
+                self.graph.op1(extend, ValType::I64, a),
+                self.graph.op1(extend, ValType::I64, b),
+            );
+            let exact = self.graph.op2(0x7C + code, ValType::I64, x, y);
+            let low = self.graph.op1(0xA7, ValType::I32, exact);
+            let low = self.normal(ty, low);
+            let again = self.graph.op1(extend, ValType::I64, low);
+            let overflows = self.graph.op2(0x52, ValType::I32, again, exact);
+            return Ok(Value::Parts(vec![low, overflows]));
+        }
+        let result = self.graph.op2(0x7C + code, ValType::I64, a, b);
+        let zero = self.graph.i64(0);
+        let overflows = match (op, ty.signed) {
+            (WideOp::OverflowingAdd, false) => self.graph.op2(0x54, ValType::I32, result, a),
+            (WideOp::OverflowingSub, false) => self.graph.op2(0x54, ValType::I32, a, b),
+            (WideOp::OverflowingAdd, true) => {
+                let x = self.graph.op2(0x85, ValType::I64, a, result);
+                let y = self.graph.op2(0x85, ValType::I64, b, result);
+                let both = self.graph.op2(0x83, ValType::I64, x, y);
+                self.graph.op2(0x53, ValType::I32, both, zero)
+            }
+            (WideOp::OverflowingSub, true) => {
+                let x = self.graph.op2(0x85, ValType::I64, a, b);
+                let y = self.graph.op2(0x85, ValType::I64, a, result);
+                let both = self.graph.op2(0x83, ValType::I64, x, y);
+                self.graph.op2(0x53, ValType::I32, both, zero)
+            }
+            (_, is_signed) => {
+                let name = if is_signed { "overflows_signed" } else { "overflows" };
+                self.helper(name, vec![a, b], ValType::I32)
+            }
+        };
+        Ok(Value::Parts(vec![result, overflows]))
+    }
+
+    pub(crate) fn either(&self, ty: Int, narrow: u32, wide: u32) -> u32 {
+        if ty.is_wide() { wide } else { narrow }
+    }
+}

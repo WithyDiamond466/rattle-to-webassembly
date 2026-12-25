@@ -1,0 +1,265 @@
+//! The few operations of MIR that wasm has no instruction for, in Rattle.
+
+#![targets("x86_64-linux")]
+
+/// The remainder of a division that rounds toward zero, which is exact.
+pub fn rem32(a: f32, b: f32) -> f32 {
+    f32::from_bits(rem(a.to_bits() as u64, b.to_bits() as u64, 23, 0xFF) as u32)
+}
+
+pub fn rem64(a: f64, b: f64) -> f64 {
+    f64::from_bits(rem(a.to_bits(), b.to_bits(), 52, 0x7FF))
+}
+
+/// On the bits of floats with this many bits after the point, and this largest exponent.
+fn rem(a: u64, b: u64, digits: u32, top: u64) -> u64 {
+    let sign = a & (top + 1).wrapping_shl(digits);
+    let (x, y) = (a ^ sign, b & (top + 1).wrapping_shl(digits).wrapping_sub(1));
+    let infinity = top.wrapping_shl(digits);
+    if x >= infinity || y > infinity || y == 0 {
+        // Not a number.
+        return infinity | 1u64.wrapping_shl(digits - 1);
+    }
+    if x < y {
+        return a;
+    }
+    let hidden = 1u64.wrapping_shl(digits);
+    let (mut rest, mut high) = parts(x, digits, hidden);
+    let (divisor, end) = parts(y, digits, hidden);
+    // Long division. The rest always stays below twice the divisor.
+    while high > end {
+        if rest >= divisor {
+            rest = rest.wrapping_sub(divisor);
+        }
+        rest = rest.wrapping_shl(1);
+        high = high.wrapping_sub(1);
+    }
+    if rest >= divisor {
+        rest = rest.wrapping_sub(divisor);
+    }
+    if rest == 0 {
+        return sign;
+    }
+    while rest < hidden {
+        rest = rest.wrapping_shl(1);
+        high = high.wrapping_sub(1);
+    }
+    if high > 0 {
+        return sign | (rest ^ hidden) | (high as u64).wrapping_shl(digits);
+    }
+    // Too small for a hidden digit. The digits that go are zeros.
+    sign | rest.wrapping_shr(1i64.wrapping_sub(high) as u32)
+}
+
+/// The digits, shifted up to the hidden one, and the exponent, which that can take below 1.
+fn parts(bits: u64, digits: u32, hidden: u64) -> (u64, i64) {
+    let high = bits.wrapping_shr(digits) as i64;
+    let mut rest = bits & hidden.wrapping_sub(1);
+    if high > 0 {
+        return (rest | hidden, high);
+    }
+    let mut high = 1i64;
+    while rest < hidden {
+        rest = rest.wrapping_shl(1);
+        high = high.wrapping_sub(1);
+    }
+    (rest, high)
+}
+
+/// Which of two blocks of bytes comes first: -1, 0 or 1.
+pub unsafe fn compare(a: *const u8, b: *const u8, size: usize) -> i8 {
+    let mut at = 0usize;
+    unsafe {
+        while at.wrapping_add(8) <= size {
+            let (x, y) = ((a.add(at) as *const u64).read_unaligned(), (b.add(at) as *const u64).read_unaligned());
+            if x != y {
+                return if swap_bytes(x) < swap_bytes(y) { -1 } else { 1 };
+            }
+            at = at.wrapping_add(8);
+        }
+        while at < size {
+            let (x, y) = (*a.add(at), *b.add(at));
+            if x != y {
+                return if x < y { -1 } else { 1 };
+            }
+            at = at.wrapping_add(1);
+        }
+    }
+    0
+}
+
+pub fn swap_bytes(x: u64) -> u64 {
+    let x = (x & 0x00FF_00FF_00FF_00FF).wrapping_shl(8) | x.wrapping_shr(8) & 0x00FF_00FF_00FF_00FF;
+    let x = (x & 0x0000_FFFF_0000_FFFF).wrapping_shl(16) | x.wrapping_shr(16) & 0x0000_FFFF_0000_FFFF;
+    x.wrapping_shl(32) | x.wrapping_shr(32)
+}
+
+pub fn reverse_bits(x: u64) -> u64 {
+    let x = (x & 0x5555_5555_5555_5555).wrapping_shl(1) | x.wrapping_shr(1) & 0x5555_5555_5555_5555;
+    let x = (x & 0x3333_3333_3333_3333).wrapping_shl(2) | x.wrapping_shr(2) & 0x3333_3333_3333_3333;
+    let x = (x & 0x0F0F_0F0F_0F0F_0F0F).wrapping_shl(4) | x.wrapping_shr(4) & 0x0F0F_0F0F_0F0F_0F0F;
+    swap_bytes(x)
+}
+
+/// Whether a product needs more than 64 bits.
+pub fn overflows(a: u64, b: u64) -> bool {
+    a != 0 && a.wrapping_mul(b) / a != b
+}
+
+pub fn overflows_signed(a: i64, b: i64) -> bool {
+    if a == 0 || b == 0 {
+        return false;
+    }
+    if a == -1 {
+        return b == i64::MIN;
+    }
+    if b == -1 {
+        return a == i64::MIN;
+    }
+    a.wrapping_mul(b) / b != a
+}
+
+// Integers of 128 bits, as two halves, the low one first.
+
+/// The high half of a product.
+pub fn mul_high(a: u64, b: u64) -> u64 {
+    let (a_low, a_high) = (a & LOW, a.wrapping_shr(32));
+    let (b_low, b_high) = (b & LOW, b.wrapping_shr(32));
+    let (first, second) = (a_low.wrapping_mul(b_low), a_low.wrapping_mul(b_high));
+    // Three numbers whose sum still fits.
+    let middle = a_high.wrapping_mul(b_low).wrapping_add(first.wrapping_shr(32)).wrapping_add(second & LOW);
+    a_high.wrapping_mul(b_high).wrapping_add(second.wrapping_shr(32)).wrapping_add(middle.wrapping_shr(32))
+}
+
+const LOW: u64 = 0xFFFF_FFFF;
+
+const TOP: u64 = 1 << 63;
+
+fn negated(low: u64, high: u64) -> (u64, u64) {
+    (0u64.wrapping_sub(low), 0u64.wrapping_sub(high).wrapping_sub((low != 0) as u64))
+}
+
+fn without_sign(low: u64, high: u64) -> (u64, u64) {
+    if (high as i64) < 0 { negated(low, high) } else { (low, high) }
+}
+
+pub fn long_divide_signed(a_low: u64, a_high: u64, b_low: u64, b_high: u64) -> (u64, u64, u64, u64) {
+    let (is_below, was_below) = (((a_high ^ b_high) as i64) < 0, (a_high as i64) < 0);
+    let (a_low, a_high) = without_sign(a_low, a_high);
+    let (b_low, b_high) = without_sign(b_low, b_high);
+    let (low, high, rest_low, rest_high) = long_divide(a_low, a_high, b_low, b_high);
+    let (low, high) = if is_below { negated(low, high) } else { (low, high) };
+    // The rest has the sign of what was divided.
+    let (rest_low, rest_high) = if was_below { negated(rest_low, rest_high) } else { (rest_low, rest_high) };
+    (low, high, rest_low, rest_high)
+}
+
+/// The quotient, and what is left.
+pub fn long_divide(a_low: u64, a_high: u64, b_low: u64, b_high: u64) -> (u64, u64, u64, u64) {
+    if b_high == 0 {
+        if a_high == 0 {
+            return (a_low / b_low, 0, a_low % b_low, 0);
+        }
+        let (high, rest) = (a_high / b_low, a_high % b_low);
+        let (low, rest) = divide_once(rest, a_low, b_low);
+        return (low, high, rest, 0);
+    }
+    if a_high < b_high {
+        return (0, 0, a_low, a_high);
+    }
+    // By the divisor's first 64 bits, which gives the quotient or 1 more. Half of `a` is divided, so that it fits.
+    let up = b_high.leading_zeros();
+    let top = if up == 0 { b_high } else { b_high.wrapping_shl(up) | b_low.wrapping_shr(64u32.wrapping_sub(up)) };
+    let (guess, _) = divide_once(a_high.wrapping_shr(1), a_low.wrapping_shr(1) | a_high.wrapping_shl(63), top);
+    let mut low = guess.wrapping_shr(63u32.wrapping_sub(up));
+    if low != 0 {
+        low = low.wrapping_sub(1);
+    }
+    let taken_high = mul_high(low, b_low).wrapping_add(low.wrapping_mul(b_high));
+    let (rest_low, rest_high) = less(a_low, a_high, low.wrapping_mul(b_low), taken_high);
+    if rest_high > b_high || rest_high == b_high && rest_low >= b_low {
+        let (rest_low, rest_high) = less(rest_low, rest_high, b_low, b_high);
+        return (low.wrapping_add(1), 0, rest_low, rest_high);
+    }
+    (low, 0, rest_low, rest_high)
+}
+
+fn less(a_low: u64, a_high: u64, b_low: u64, b_high: u64) -> (u64, u64) {
+    (a_low.wrapping_sub(b_low), a_high.wrapping_sub(b_high).wrapping_sub((a_low < b_low) as u64))
+}
+
+/// Divides by 64 bits what is less than 2^64 of them. This is long division with two digits of 32 bits.
+fn divide_once(high: u64, low: u64, by: u64) -> (u64, u64) {
+    if high == 0 {
+        return (low / by, low % by);
+    }
+    let up = by.leading_zeros();
+    let by = by.wrapping_shl(up);
+    let high = if up == 0 { high } else { high.wrapping_shl(up) | low.wrapping_shr(64u32.wrapping_sub(up)) };
+    let low = low.wrapping_shl(up);
+    let (first, rest) = digit(high, low.wrapping_shr(32), by);
+    let (second, rest) = digit(rest, low & LOW, by);
+    (first.wrapping_shl(32) | second, rest.wrapping_shr(up))
+}
+
+/// One digit of a quotient, for a divisor with its top bit set, and what is left.
+fn digit(rest: u64, next: u64, by: u64) -> (u64, u64) {
+    let (by_high, by_low) = (by.wrapping_shr(32), by & LOW);
+    let (mut digit, mut left) = (rest / by_high, rest % by_high);
+    // The first digit of `by` alone gives at most 2 too much.
+    while digit > LOW || digit.wrapping_mul(by_low) > (left.wrapping_shl(32) | next) {
+        digit = digit.wrapping_sub(1);
+        left = left.wrapping_add(by_high);
+        if left > LOW {
+            break;
+        }
+    }
+    (digit, (rest.wrapping_shl(32) | next).wrapping_sub(digit.wrapping_mul(by)))
+}
+
+/// 64 bits that round as all of them do, and how many more places there are. The number is at least 2^64.
+fn shortened(low: u64, high: u64) -> (u64, u64) {
+    let up = high.leading_zeros();
+    let top = if up == 0 { high } else { high.wrapping_shl(up) | low.wrapping_shr(64u32.wrapping_sub(up)) };
+    (top | (low.wrapping_shl(up) != 0) as u64, 64u64.wrapping_sub(up as u64))
+}
+
+pub fn long_to_f64(low: u64, high: u64, signed: bool) -> f64 {
+    let is_below = signed && (high as i64) < 0;
+    let (low, high) = if is_below { negated(low, high) } else { (low, high) };
+    let size = if high == 0 { low as f64 } else {
+        let (top, more) = shortened(low, high);
+        top as f64 * f64::from_bits(more.wrapping_add(1023).wrapping_shl(52))
+    };
+    if is_below { -size } else { size }
+}
+
+pub fn long_to_f32(low: u64, high: u64, signed: bool) -> f32 {
+    let is_below = signed && (high as i64) < 0;
+    let (low, high) = if is_below { negated(low, high) } else { (low, high) };
+    let size = if high == 0 { low as f32 } else {
+        let (top, more) = shortened(low, high);
+        top as f32 * f32::from_bits((more as u32).wrapping_add(127).wrapping_shl(23))
+    };
+    if is_below { -size } else { size }
+}
+
+/// The number without what is after the point, or the nearest that fits. What isn't a number gives 0.
+pub fn long_from_f64(x: f64, signed: bool) -> (u64, u64) {
+    let bits = x.to_bits();
+    let (is_below, places) = (bits >> 63 != 0, bits.wrapping_shr(52) & 0x7FF);
+    if x != x || places < 1023 || is_below && !signed {
+        return (0, 0);
+    }
+    if places >= if signed { 1023 + 127 } else { 1023 + 128 } {
+        return if !signed { (u64::MAX, u64::MAX) } else if is_below { (0, TOP) } else { (u64::MAX, TOP - 1) };
+    }
+    let digits = bits & ((1 << 52) - 1) | 1 << 52;
+    let (low, high) = if places <= 1023 + 52 {
+        (digits.wrapping_shr((1023u64 + 52).wrapping_sub(places) as u32), 0)
+    } else {
+        let up = places.wrapping_sub(1023 + 52) as u32;
+        if up >= 64 { (0, digits.wrapping_shl(up)) } else { (digits.wrapping_shl(up), digits.wrapping_shr(64u32.wrapping_sub(up))) }
+    };
+    if is_below { negated(low, high) } else { (low, high) }
+}

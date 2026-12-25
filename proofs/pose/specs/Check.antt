@@ -1,0 +1,742 @@
+-- The checker. It walks through a module's code once for all inputs, with a formula in place of each value, and compares
+-- the floats that are stored with those of a plan. Nobody has to believe this file: `Sound` proves that a yes is right.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.pose.specs.Decode use decode
+from Rattle.pose.specs.Plan use
+    Array, Job, Num, One, Plan, Term, Two, Write, bits, done, each, fetch, from_num, given, if_below, if_less, lit, minus,
+    negate, one, plus, product, quotient, read, remainder, root, term, two, whole, writes
+from Rattle.pose.specs.Same use exported
+from Rattle.pose.specs.Wasm use
+    Binary, Code, Function, Module, Unary, binary, bit, block, br, br_if, call, const, end, f32_add, f32_convert_i32_u,
+    f32_copysign, f32_div, f32_lt, f32_mul, f32_neg, f32_sqrt, f32_sub, f32_trunc, f32x4_add, f32x4_extract_lane,
+    f32x4_mul, f32x4_splat, global_get, global_set, i32_add, i32_and, i32_eqz, i32_lt_u, i32_mul, i32_shl, i32_sub,
+    i32_wrap_i64, i64_add, i64_extend_i32_u, i64_lt_u, if_else, load, local_get, local_set, local_tee, loop, reinterpret,
+    return, store, unary, unreachable, v128_load, v128_store
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Formulas for whole numbers. The variables stand in order, so equal sums mostly look the same.
+
+unfoldable pub same_num : Num → Num → Bool
+same_num (lit m) (lit n) = eqb m n
+same_num (term c x m) (term d y n) = eqb c d && eqb x y && same_num m n
+same_num (fetch c i m) (fetch d j n) = eqb c d && same_num i j && same_num m n
+same_num _ _ = false
+
+unfoldable pub add_lit : ℕ → Num → Num
+add_lit k (lit m) = lit (m + k)
+add_lit k (term c x n) = term c x (add_lit k n)
+add_lit k (fetch c i n) = fetch c i (add_lit k n)
+
+unfoldable pub add_term : ℕ → ℕ → Num → Num
+add_term c x (lit m) = term c x (lit m)
+add_term c x (term d y n) =
+    cond (eqb x y) (term (c + d) x n)
+      (cond (ltb x y) (term c x (term d y n)) (term d y (add_term c x n)))
+add_term c x (fetch d j n) = term c x (fetch d j n)
+
+unfoldable pub add_fetch : ℕ → Num → Num → Num
+add_fetch c i (lit m) = fetch c i (lit m)
+add_fetch c i (term d y n) = term d y (add_fetch c i n)
+add_fetch c i (fetch d j n) =
+    cond (same_num i j) (fetch (c + d) i n) (fetch d j (add_fetch c i n))
+
+unfoldable pub add : Num → Num → Num
+add (lit k) n = add_lit k n
+add (term c x m) n = add_term c x (add m n)
+add (fetch c i m) n = add_fetch c i (add m n)
+
+unfoldable pub scale : ℕ → Num → Num
+scale k (lit m) = lit (k * m)
+scale k (term c x n) = term (k * c) x (scale k n)
+scale k (fetch c i n) = fetch (k * c) i (scale k n)
+
+-- A quarter, if every part of the sum has one.
+unfoldable pub quarter : Num → Option Num
+quarter (lit m) = cond (eqb (m % 4) 0) (some (lit (m / 4))) none
+quarter (term c x n) =
+    elim (quarter n) [ none ↦ none | some n' ↦ cond (eqb (c % 4) 0) (some (term (c / 4) x n')) none ]
+quarter (fetch c i n) =
+    elim (quarter n) [ none ↦ none | some n' ↦ cond (eqb (c % 4) 0) (some (fetch (c / 4) i n')) none ]
+
+abbrev pub variable : ℕ → Num
+variable x = term 1 x (lit 0)
+
+-- `n` with `m` for the variable x.
+unfoldable pub put_num : ℕ → Num → Num → Num
+put_num x m (lit k) = lit k
+put_num x m (term c y n) = cond (eqb x y) (add (scale c m) (put_num x m n)) (term c y (put_num x m n))
+put_num x m (fetch c i n) = fetch c (put_num x m i) (put_num x m n)
+
+unfoldable pub lacks : ℕ → Num → Bool
+lacks x (lit k) = true
+lacks x (term c y n) = not (eqb x y) && lacks x n
+lacks x (fetch c i n) = lacks x i && lacks x n
+
+-- ---- Formulas for floats
+
+unfoldable pub same_one : One → One → Bool
+same_one negate negate = true
+same_one root root = true
+same_one whole whole = true
+same_one _ _ = false
+
+unfoldable pub same_two : Two → Two → Bool
+same_two plus plus = true
+same_two minus minus = true
+same_two product product = true
+same_two quotient quotient = true
+same_two remainder remainder = true
+same_two _ _ = false
+
+unfoldable pub same_term : Term → Term → Bool
+same_term (read x i) (read y j) = eqb x y && same_num i j
+same_term (given x) (given y) = eqb x y
+same_term (bits b) (bits c) = eqb b c
+same_term (from_num m) (from_num n) = same_num m n
+same_term (one f t) (one g u) = same_one f g && same_term t u
+same_term (two f t t') (two g u u') = same_two f g && same_term t u && same_term t' u'
+same_term _ _ = false
+
+unfoldable pub has : List ℕ → ℕ → Bool
+has [] y = false
+has (x ∷ l) y = eqb x y || has l y
+
+-- Whether it keeps its value while floats are stored, but none in the arrays `kept`.
+unfoldable pub steady : (kept : List ℕ) → Term → Bool
+steady kept (read x _) = has kept x
+steady kept (given _) = true
+steady kept (bits _) = true
+steady kept (from_num _) = true
+steady kept (one _ t) = steady kept t
+steady kept (two _ t u) = steady kept t && steady kept u
+steady kept _ = false
+
+unfoldable pub put_term : ℕ → Num → Term → Term
+put_term x m (read y i) = read y (put_num x m i)
+put_term x m (given y) = given y
+put_term x m (bits b) = bits b
+put_term x m (from_num n) = from_num (put_num x m n)
+put_term x m (one f t) = one f (put_term x m t)
+put_term x m (two f t u) = two f (put_term x m t) (put_term x m u)
+put_term x m (if_less n n' t u) =
+    if_less (put_num x m n) (put_num x m n') (put_term x m t) (put_term x m u)
+put_term x m (if_below y z t u) =
+    if_below (put_term x m y) (put_term x m z) (put_term x m t) (put_term x m u)
+
+-- ---- What is known on a path
+
+pub data Test : Type 0 where
+  less : Num → Num → Test
+  below : Term → Term → Test
+
+pub record Fact : Type 0 where
+  pub test : Test
+  pub holds : Bool
+
+unfoldable pub same_test : Test → Test → Bool
+same_test (less m n) (less m' n') = same_num m m' && same_num n n'
+same_test (below t u) (below t' u') = same_term t t' && same_term u u'
+same_test _ _ = false
+
+-- The most that a number of 32 bits can be if it is below `n`. A variable has 32 bits, too.
+unfoldable pub under : Num → ℕ
+under (lit n) = n - 1
+under (term c x (lit m)) = cond (eqb c 1 && eqb m 0) (2 ^ 32 - 2) (2 ^ 32 - 1)
+under _ = 2 ^ 32 - 1
+
+-- The most that `n`, a number of 32 bits, can be.
+unfoldable pub limit : List Fact → Num → ℕ
+limit [] n = 2 ^ 32 - 1
+limit (record { test = less m m'; holds = true } ∷ facts) n =
+    cond (same_num m n) (under m') (limit facts n)
+limit (_ ∷ facts) n = limit facts n
+
+unfoldable pub most : List Fact → Num → ℕ
+most facts (lit m) = m
+most facts (term c x n) = c * limit facts (variable x) + most facts n
+most facts (fetch c i n) = c * limit facts (fetch 1 i (lit 0)) + most facts n
+
+unfoldable pub least : Num → ℕ
+least (lit m) = m
+least (term _ _ n) = least n
+least (fetch _ _ n) = least n
+
+unfoldable pub known : List Fact → Test → Option Bool
+known [] test = none
+known (f ∷ facts) test = cond (same_test f.test test) (some f.holds) (known facts test)
+
+unfoldable pub compared : List Fact → Test → Option Bool
+compared facts (less m n) =
+    cond (same_num m n || leb (most facts n) (least m)) (some false)
+      (cond (ltb (most facts m) (least n)) (some true) none)
+compared facts (below _ _) = none
+
+unfoldable pub decide : List Fact → Test → Option Bool
+decide facts test = elim (known facts test) [ some b ↦ some b | none ↦ compared facts test ]
+
+-- A formula with its choices made, where they are known.
+unfoldable pub settle : List Fact → Term → Term
+settle facts (one f t) = one f (settle facts t)
+settle facts (two f t u) = two f (settle facts t) (settle facts u)
+settle facts (if_less m n t u) =
+    elim (decide facts (less m n)) [
+    | some true ↦ settle facts t
+    | some false ↦ settle facts u
+    | none ↦ if_less m n t u
+    ]
+settle facts (if_below x y t u) =
+    elim (decide facts (below x y)) [
+    | some true ↦ settle facts t
+    | some false ↦ settle facts u
+    | none ↦ if_below x y t u
+    ]
+settle facts t = t
+
+-- ---- What is known of a value: nothing, a number, a float, a 1 or 0 for a test that has this outcome, or four floats
+
+pub data Shape : Type 0 where
+  any : Shape
+  num : Num → Shape
+  real : Term → Shape
+  flag : Bool → Test → Shape
+  vec : (a b c d : Term) → Shape
+
+-- `left` has the arrays whose length is still to be tested. One was too short in `short`.
+pub data Lengths : Type 0 where
+  left : List Array → Lengths
+  short : Lengths
+
+-- `plan` is what is left to do. `dirty` has the arrays in which floats of its first `writes` are stored already.
+pub record Known : Type 0 where
+  pub stack : List Shape
+  pub locals : List Shape
+  pub globals : List ℕ
+  pub facts : List Fact
+  pub lengths : Lengths
+  pub plan : Plan
+  pub dirty : List ℕ
+
+pub data Exit : Type 0 where
+  ended returned : Exit
+  jumped : ℕ → Exit
+
+-- The array that an address lies in, and the bytes from its start.
+unfoldable pub find_array : List Array → ℕ → Option Array
+find_array [] x = none
+find_array (a ∷ l) x = cond (eqb a.address x) (some a) (find_array l x)
+
+unfoldable pub opened : Known → Bool
+opened s = elim s.lengths [ left [] ↦ true | _ ↦ false ]
+
+-- `copysign (t - trunc t) t` is the remainder of t by 1.
+unfoldable pub with_sign_of : Term → Term → Shape
+with_sign_of (two minus t (one whole t')) u =
+    cond (same_term t t' && same_term t u) (real (two remainder t (bits 0x3f800000))) any
+with_sign_of _ _ = any
+
+-- ---- Branches
+
+-- The test of an array's length, if it is the next one.
+unfoldable pub measured : Lengths → Test → Bool → Lengths
+measured (left (a ∷ l)) test b =
+    cond (same_test test (less (variable a.length) (lit a.least))) (cond b short (left l)) (left (a ∷ l))
+measured lengths test b = lengths
+
+unfoldable pub learn : Test → Bool → Known → Known
+learn test b s = record s {
+  facts = record { test = test; holds = b } ∷ s.facts;
+  lengths = measured s.lengths test b;
+}
+
+-- Goes on where the value is not 0, and where it is 0. Both have to do, unless it is known which it is.
+unfoldable pub fork : Shape → Known → (Bool → Known → Bool) → Bool
+fork (num (lit m)) s next = next (not (eqb m 0)) s
+fork (flag b test) s next =
+    elim (decide s.facts test) [
+    | some r ↦ next (beq b r) s
+    | none ↦ next b (learn test true s) && next (not b) (learn test false s)
+    ]
+fork _ _ _ = false
+
+-- ---- Loops
+
+-- The locals that code changes.
+unfoldable pub changed : Code → List ℕ
+changed (local_set x rest) = x ∷ changed rest
+changed (local_tee x rest) = x ∷ changed rest
+changed (block body rest) = changed body ++ changed rest
+changed (loop body rest) = changed body ++ changed rest
+changed (if_else first other rest) = changed first ++ changed other ++ changed rest
+changed end = []
+changed (unreachable rest) = changed rest
+changed (return rest) = changed rest
+changed (br _ rest) = changed rest
+changed (br_if _ rest) = changed rest
+changed (call _ rest) = changed rest
+changed (local_get _ rest) = changed rest
+changed (global_get _ rest) = changed rest
+changed (global_set _ rest) = changed rest
+changed (const _ rest) = changed rest
+changed (load _ rest) = changed rest
+changed (store _ rest) = changed rest
+changed (v128_load _ rest) = changed rest
+changed (v128_store _ rest) = changed rest
+changed (unary _ rest) = changed rest
+changed (binary _ rest) = changed rest
+
+unfoldable pub forget : List ℕ → List Shape → List Shape
+forget [] l = l
+forget (x ∷ xs) l = forget xs (set l x any)
+
+-- The arrays that a plan doesn't write.
+unfoldable pub unwritten : ℕ → List Write → Bool
+unwritten x [] = true
+unwritten x (w ∷ ws) = not (eqb x w.array) && unwritten x ws
+
+unfoldable pub spares : ℕ → Plan → Bool
+spares x done = true
+spares x (each _ _ body rest) = spares x body && spares x rest
+spares x (writes ws rest) = unwritten x ws && spares x rest
+
+unfoldable pub spared : Plan → List Array → List ℕ
+spared p [] = []
+spared p (a ∷ l) = cond (spares a.address p) (a.address ∷ spared p l) (spared p l)
+
+-- What stays true of a value while floats are stored, but none in the arrays `kept`.
+unfoldable pub lasting : (kept : List ℕ) → Shape → Shape
+lasting kept (real t) = cond (steady kept t) (real t) any
+lasting kept (num n) = num n
+lasting kept (vec a b c d) =
+    cond (steady kept a && steady kept b && steady kept c && steady kept d) (vec a b c d) any
+lasting kept _ = any
+
+unfoldable pub lasting_facts : ℕ → List Fact → List Fact
+lasting_facts x [] = []
+lasting_facts x (f ∷ facts) =
+    cond (keeps f.test) (f ∷ lasting_facts x facts) (lasting_facts x facts)
+  where
+    keeps : Test → Bool
+    keeps (less m n) = lacks x m && lacks x n
+    keeps (below _ _) = false
+
+-- A guess of what is true at the start of each turn: a loop begins by reading its counter, and the other locals that it
+-- changes may hold anything. The guess is checked.
+unfoldable pub guess : ℕ → Code → List Shape → List Shape
+guess x body l = with_counter body (forget (changed body) l)
+  where
+    with_counter : Code → List Shape → List Shape
+    with_counter (local_get y _) l = set l y (num (variable x))
+    with_counter _ l = l
+
+unfoldable pub put_shape : ℕ → Num → Shape → Shape
+put_shape x m (num n) = num (put_num x m n)
+put_shape x m (real t) = real (put_term x m t)
+put_shape x m (vec a b c d) = vec (put_term x m a) (put_term x m b) (put_term x m c) (put_term x m d)
+put_shape x m _ = any
+
+-- Whether the first says nothing that the second doesn't.
+unfoldable pub covers_one : Shape → Shape → Bool
+covers_one any _ = true
+covers_one (num m) (num n) = same_num m n
+covers_one (real t) (real u) = same_term t u
+covers_one (vec a b c d) (vec a' b' c' d') = same_term a a' && same_term b b' && same_term c c' && same_term d d'
+covers_one _ _ = false
+
+unfoldable pub covers : List Shape → List Shape → Bool
+covers [] [] = true
+covers (v ∷ l) (w ∷ l') = covers_one v w && covers l l'
+covers _ _ = false
+
+unfoldable pub same_list : List ℕ → List ℕ → Bool
+same_list [] [] = true
+same_list (x ∷ l) (y ∷ l') = eqb x y && same_list l l'
+same_list _ _ = false
+
+unfoldable pub finished : Plan → Bool
+finished done = true
+finished (writes [] rest) = finished rest
+finished _ = false
+
+unfoldable pub none_of : List ℕ → List ℕ → Bool
+none_of [] dirty = true
+none_of (x ∷ kept) dirty = not (has dirty x) && none_of kept dirty
+
+-- A turn has to jump back with all its floats stored, none in the arrays `kept`, and with the guess true of the next turn.
+unfoldable pub closes : (kept : List ℕ) → ℕ → List Shape → List ℕ → Exit → Known → Bool
+closes kept x guessed globals (jumped zero) s =
+    finished s.plan
+    && none_of kept s.dirty
+    && covers (map (put_shape x (term 1 x (lit 1))) guessed) s.locals
+    && same_list globals s.globals
+closes _ _ _ _ _ _ = false
+
+-- ---- Code
+
+abbrev pub push : Shape → List Shape → Known → Known
+push v l s = record s { stack = v ∷ l }
+
+-- What to do where code ends: `next` is for the code around it, and `go` for the code after it.
+abbrev pub Next : Type 0
+Next = Exit → Known → Bool
+
+unfoldable pub after_block : Next → (Known → Bool) → Next
+after_block next go ended s = go s
+after_block next go (jumped zero) s = go s
+after_block next go (jumped (suc l)) s = next (jumped l) s
+after_block next go returned s = next returned s
+
+unfoldable pub after_loop : Next → (Known → Bool) → Next
+after_loop next go ended s = go s
+after_loop next go (jumped zero) s = false
+after_loop next go (jumped (suc l)) s = next (jumped l) s
+after_loop next go returned s = next returned s
+
+unfoldable pub after_call : (Shape → Known → Bool) → Next
+after_call go (jumped (suc _)) s = false
+after_call go _ s = elim s.stack [ [] ↦ false | v ∷ _ ↦ go v s ]
+
+unfoldable pub get_function : List Function → ℕ → Option Function
+get_function [] _ = none
+get_function (f ∷ _) zero = some f
+get_function (_ ∷ l) (suc n) = get_function l n
+
+unfoldable pub zeros : ℕ → List Shape
+zeros n = replicate n (num (lit 0))
+
+-- At the start of a turn: the counter is below its bound.
+unfoldable pub turn_of : Known → ℕ → Num → Plan → List Shape → Known
+turn_of s x m first guessed = record s {
+  stack = [];
+  locals = guessed;
+  facts = record { test = less (variable x) m; holds = true } ∷ lasting_facts x s.facts;
+  plan = first;
+}
+
+-- After the last turn: the counter has reached its bound.
+unfoldable pub last_of : Known → ℕ → Num → Plan → List Shape → Known
+last_of s x m then guessed = record s {
+  stack = [];
+  locals = map (put_shape x m) guessed;
+  facts = lasting_facts x s.facts;
+  plan = then;
+}
+
+-- ---- Values and memory
+
+mod _ (job : Job) where
+  unfoldable pub place : Num → Option (Array × Num)
+  place (term c x n) =
+      cond (eqb c 1) (elim (find_array job.arrays x) [ none ↦ none | some a ↦ some (a , n) ]) none
+  place _ = none
+
+  -- Whether a number is below 2^32, so that no addition was cut off.
+  unfoldable pub small : Known → Num → Bool
+  small s n =
+      ltb (most s.facts n) (2 ^ 32)
+      || opened s
+      && elim (place n) [ none ↦ false | some (a , m) ↦ ltb (most s.facts m) (4 * a.least) ]
+
+  unfoldable pub if_small : Known → Num → Shape
+  if_small s n = cond (small s n) (num n) any
+
+  -- An element whose four bytes begin at this address: its array and index.
+  unfoldable pub element : Known → Num → Option (Array × Num)
+  element s n =
+      elim (place n) [
+      | none ↦ none
+      | some (a , m) ↦ elim (quarter m) [
+          none ↦ none
+        | some i ↦ cond (opened s && ltb (most s.facts i) a.least) (some (a , i)) none
+        ]
+      ]
+
+  -- A constant and an argument may be floats, too.
+  unfoldable pub as_real : Shape → Option Term
+  as_real (real t) = some t
+  as_real (num (lit b)) = cond (ltb b (2 ^ 32)) (some (bits b)) none
+  as_real (num (term c x (lit m))) =
+      cond (eqb c 1 && eqb m 0 && ltb x (length job.takes)) (some (given x)) none
+  as_real _ = none
+
+  unfoldable pub made_one : One → Shape → Shape
+  made_one f v = elim (as_real v) [ none ↦ any | some t ↦ real (one f t) ]
+
+  unfoldable pub made_two : Two → Shape → Shape → Shape
+  made_two f v w =
+      elim (as_real v) [
+      | none ↦ any
+      | some t ↦ elim (as_real w) [ none ↦ any | some u ↦ real (two f t u) ]
+      ]
+
+  unfoldable pub shape_one : Known → Unary → Shape → Shape
+  shape_one s i32_eqz (num (lit m)) = num (lit (bit (eqb m 0)))
+  shape_one s i32_eqz (flag b test) = flag (not b) test
+  shape_one s i32_wrap_i64 (num n) = if_small s n
+  shape_one s i64_extend_i32_u v = v
+  shape_one s f32_neg v = made_one negate v
+  shape_one s f32_trunc v = made_one whole v
+  shape_one s f32_sqrt v = made_one root v
+  shape_one s f32_convert_i32_u (num n) = real (from_num n)
+  shape_one s reinterpret v = v
+  shape_one s f32x4_splat v = elim (as_real v) [ none ↦ any | some t ↦ vec t t t t ]
+  shape_one s (f32x4_extract_lane k) (vec a b c d) =
+      cond (eqb k 0) (real a) (cond (eqb k 1) (real b) (cond (eqb k 2) (real c) (cond (eqb k 3) (real d) any)))
+  shape_one s _ _ = any
+
+  unfoldable pub shape_two : Known → Binary → Shape → Shape → Shape
+  shape_two s i32_lt_u (num m) (num n) = flag true (less m n)
+  shape_two s i64_lt_u (num m) (num n) = flag true (less m n)
+  shape_two s i32_add (num (lit m)) (num (lit n)) = num (lit ((m + n) % 2 ^ 32))
+  shape_two s i32_add (num m) (num n) = if_small s (add m n)
+  shape_two s i64_add (num m) (num n) = if_small s (add m n)
+  shape_two s i32_sub (num (lit m)) (num (lit n)) = num (lit ((m + (2 ^ 32 - n)) % 2 ^ 32))
+  shape_two s i32_mul (num m) (num (lit k)) = if_small s (scale k m)
+  shape_two s i32_shl (num m) (num (lit k)) = cond (ltb k 32) (if_small s (scale (2 ^ k) m)) any
+  shape_two s i32_and (num m) (num (lit k)) =
+      cond (eqb k 65535 && ltb (most s.facts m) (2 ^ 16)) (num m) any
+  shape_two s f32_lt v w =
+      elim (as_real v) [
+      | none ↦ any
+      | some t ↦ elim (as_real w) [ none ↦ any | some u ↦ flag true (below t u) ]
+      ]
+  shape_two s f32_add v w = made_two plus v w
+  shape_two s f32_sub v w = made_two minus v w
+  shape_two s f32_mul v w = made_two product v w
+  shape_two s f32_div v w = made_two quotient v w
+  shape_two s f32_copysign (real t) (real u) = with_sign_of t u
+  shape_two s f32x4_add (vec a b c d) (vec a' b' c' d') = vec (two plus a a') (two plus b b') (two plus c c') (two plus d d')
+  shape_two s f32x4_mul (vec a b c d) (vec a' b' c' d') =
+      vec (two product a a') (two product b b') (two product c c') (two product d d')
+  shape_two s _ _ _ = any
+
+  unfoldable pub loaded : Known → Num → Option Shape
+  loaded s n =
+      elim (element s n) [
+      | none ↦ none
+      | some (a , i) ↦
+          cond (eqb a.address job.wholes) (some (num (fetch 1 i (lit 0))))
+            (cond (has s.dirty a.address) none (some (real (read a.address i))))
+      ]
+
+  unfoldable pub loaded_real : Known → Num → Option Term
+  loaded_real s n = elim (loaded s n) [ some (real t) ↦ some t | _ ↦ none ]
+
+  unfoldable pub loaded_four : Known → Num → Option Shape
+  loaded_four s n =
+      elim (loaded_real s n) [ none ↦ none | some a ↦
+        elim (loaded_real s (add_lit 4 n)) [ none ↦ none | some b ↦
+          elim (loaded_real s (add_lit 8 n)) [ none ↦ none | some c ↦
+            elim (loaded_real s (add_lit 12 n)) [ none ↦ none | some d ↦ some (vec a b c d) ] ] ] ]
+
+  -- What is known after the store of the plan's next float.
+  unfoldable pub stored : Known → Num → Shape → Option Known
+  stored s n v =
+      elim (element s n) [
+      | none ↦ none
+      | some (a , i) ↦ elim s.plan [
+          writes (w ∷ ws) rest ↦ elim (as_real v) [
+            none ↦ none
+          | some t ↦
+              cond (a.written
+                  && eqb w.array a.address
+                  && same_num w.index i
+                  && same_term (settle s.facts w.term) t)
+                (some (record s { plan = writes ws rest; dirty = a.address ∷ s.dirty })) none
+          ]
+        | _ ↦ none
+        ]
+      ]
+
+  unfoldable pub stored_four : Known → Num → Shape → Option Known
+  stored_four s n (vec a b c d) =
+      elim (stored s n (real a)) [ none ↦ none | some s ↦
+        elim (stored s (add_lit 4 n) (real b)) [ none ↦ none | some s ↦
+          elim (stored s (add_lit 8 n) (real c)) [ none ↦ none | some s ↦ stored s (add_lit 12 n) (real d) ] ] ]
+  stored_four s n _ = none
+
+  -- `walk n code s next` is true if every way out of the code, from what is known in `s`, satisfies `next`.
+  unfoldable pub walk : List Function → ℕ → Code → Known → Next → Bool
+  walk functions zero _ _ _ = false
+  walk functions (suc n) end s next = next ended s
+  walk functions (suc n) (unreachable _) s next = false
+  walk functions (suc n) (return _) s next = next returned s
+  walk functions (suc n) (br l _) s next = next (jumped l) s
+  walk functions (suc n) (br_if l rest) s next =
+      elim s.stack [
+      | [] ↦ false
+      | v ∷ deep ↦ fork v (record s { stack = deep })
+          (λ taken s'. cond taken (next (jumped l) s') (walk functions n rest s' next))
+      ]
+  walk functions (suc n) (block body rest) s next =
+      walk functions n body (record s { stack = [] })
+        (after_block next λ s'. walk functions n rest (record s' { stack = map (lasting []) s.stack }) next)
+  walk functions (suc n) (loop body rest) s next =
+      elim s.plan [
+      | each x m first then ↦
+          let kept = spared first job.arrays in
+          let guessed = map (lasting kept) (guess x body s.locals) in
+          opened s
+          && same_list s.dirty []
+          && lacks x m
+          && ltb (most s.facts m) (2 ^ 32)
+          && leb (length job.takes) x
+          && covers (map (put_shape x (lit 0)) guessed) s.locals
+          && walk functions n body (turn_of s x m first guessed) (closes kept x guessed s.globals)
+          && walk functions n body (last_of s x m then guessed)
+            (after_loop next λ s'. walk functions n rest (record s' { stack = map (lasting []) s.stack }) next)
+      | _ ↦ false
+      ]
+  walk functions (suc n) (if_else first other rest) s next =
+      elim s.stack [
+      | [] ↦ false
+      | v ∷ deep ↦ fork v (record s { stack = [] }) λ taken s'.
+          walk functions n (cond taken first other) s'
+            (after_block next λ s''. walk functions n rest (record s'' { stack = map (lasting []) deep }) next)
+      ]
+  walk functions (suc n) (call f rest) s next =
+      elim (get_function functions f) [
+      | none ↦ false
+      | some g ↦
+          leb (length g.takes) (length s.stack)
+          && walk functions n g.body
+            (record s { stack = []; locals = reverse (take (length g.takes) s.stack) ++ zeros g.locals })
+            (after_call λ v s'.
+              walk functions n rest
+                (record s' {
+                  stack = v ∷ map (lasting []) (drop (length g.takes) s.stack);
+                  locals = map (lasting []) s.locals;
+                })
+                next)
+      ]
+  walk functions (suc n) (local_get x rest) s next = walk functions n rest (push (get_or s.locals x any) s.stack s) next
+  walk functions (suc n) (local_set x rest) s next =
+      elim s.stack [
+      | [] ↦ false
+      | v ∷ deep ↦ walk functions n rest (record s { stack = deep; locals = set s.locals x v }) next
+      ]
+  walk functions (suc n) (local_tee x rest) s next =
+      elim s.stack [
+      | [] ↦ false
+      | v ∷ deep ↦ walk functions n rest (record s { locals = set s.locals x v }) next
+      ]
+  walk functions (suc n) (global_get x rest) s next =
+      walk functions n rest (push (num (lit (get_or s.globals x 0))) s.stack s) next
+  walk functions (suc n) (global_set x rest) s next =
+      elim s.stack [
+      | num (lit g) ∷ deep ↦
+          walk functions n rest (record s { stack = deep; globals = set s.globals x g }) next
+      | _ ↦ false
+      ]
+  walk functions (suc n) (const v rest) s next = walk functions n rest (push (num (lit v)) s.stack s) next
+  walk functions (suc n) (load offset rest) s next =
+      elim s.stack [
+      | num m ∷ deep ↦ elim (loaded s (add_lit offset m)) [
+          none ↦ false
+        | some v ↦ walk functions n rest (push v deep s) next
+        ]
+      | _ ↦ false
+      ]
+  walk functions (suc n) (store offset rest) s next =
+      elim s.stack [
+      | v ∷ num m ∷ deep ↦ elim (stored s (add_lit offset m) v) [
+          none ↦ false
+        | some s' ↦ walk functions n rest (record s' { stack = deep }) next
+        ]
+      | _ ↦ false
+      ]
+  walk functions (suc n) (v128_load offset rest) s next =
+      elim s.stack [
+      | num m ∷ deep ↦ elim (loaded_four s (add_lit offset m)) [
+          none ↦ false
+        | some v ↦ walk functions n rest (push v deep s) next
+        ]
+      | _ ↦ false
+      ]
+  walk functions (suc n) (v128_store offset rest) s next =
+      elim s.stack [
+      | v ∷ num m ∷ deep ↦ elim (stored_four s (add_lit offset m) v) [
+          none ↦ false
+        | some s' ↦ walk functions n rest (record s' { stack = deep }) next
+        ]
+      | _ ↦ false
+      ]
+  walk functions (suc n) (unary op rest) s next =
+      elim s.stack [
+      | [] ↦ false
+      | v ∷ deep ↦ walk functions n rest (push (shape_one s op v) deep s) next
+      ]
+  walk functions (suc n) (binary op rest) s next =
+      elim s.stack [ w ∷ v ∷ deep ↦ walk functions n rest (push (shape_two s op v w) deep s) next | _ ↦ false ]
+
+-- ---- A module
+
+-- The arguments, with the last on top.
+unfoldable pub arguments_down : ℕ → List Shape
+arguments_down zero = []
+arguments_down (suc n) = num (variable n) ∷ arguments_down n
+
+unfoldable pub begins : Job → Module → Known
+begins job m = record {
+  stack = arguments_down (length job.takes);
+  locals = [];
+  globals = m.globals;
+  facts = [];
+  lengths = left job.arrays;
+  plan = job.plan;
+  dirty = [];
+}
+
+-- The answer is 0 where an array was too short, and 1 once all of the plan is done.
+unfoldable pub right_answer : Lengths → Plan → List Shape → Bool
+right_answer short _ (num (lit r) ∷ []) = eqb r 0
+right_answer (left []) plan (num (lit r) ∷ []) = eqb r 1 && finished plan
+right_answer _ _ _ = false
+
+unfoldable pub finishes : List ℕ → Exit → Known → Bool
+finishes globals ended s = same_list globals s.globals && right_answer s.lengths s.plan s.stack
+finishes _ _ _ = false
+
+-- No exported global can change.
+unfoldable pub sealed : List ℕ → List (List ℕ × ℕ × ℕ) → Bool
+sealed mutable [] = true
+sealed mutable ((_ , kind , index) ∷ l) =
+    (not (eqb kind 3) || eqb (get_or mutable index 0) 0) && sealed mutable l
+
+unfoldable pub new_address : ℕ → List Array → Bool
+new_address x [] = true
+new_address x (a ∷ l) = not (eqb x a.address) && new_address x l
+
+-- The arrays have different variables, which are arguments, and the whole numbers are not written.
+unfoldable pub orderly : ℕ → ℕ → List Array → Bool
+orderly arguments wholes [] = true
+orderly arguments wholes (a ∷ l) =
+    ltb a.address arguments
+    && ltb a.length arguments
+    && not (eqb a.address wholes && a.written)
+    && new_address a.address l
+    && orderly arguments wholes l
+
+unfoldable pub typed : List ℕ → Option Function → Bool
+typed takes none = false
+typed takes (some f) = same_list f.takes takes && same_list f.gives (0x7f ∷ [])
+
+unfoldable pub accepts_function : Job → Module → Option ℕ → Bool
+accepts_function job m none = false
+accepts_function job m (some f) =
+    typed job.takes (get_function m.functions f)
+    && walk job m.functions 100000 (call f end) (begins job m) (finishes m.globals)
+
+unfoldable pub accepts : Job → List ℕ → Module → Bool
+accepts job name m =
+    sealed m.mutable m.exports
+    && orderly (length job.takes) job.wholes job.arrays
+    && accepts_function job m (exported m.exports name)
+
+-- Whether the bytes are a module whose function of this name does the job.
+unfoldable pub check : Job → List ℕ → List ℕ → Bool
+check job name bytes = elim (decode bytes) [ none ↦ false | some m ↦ accepts job name m ]

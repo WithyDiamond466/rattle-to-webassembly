@@ -1,0 +1,417 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.pose.crate.needs use
+    plain-all-loop-e-init-goal, plain-all-loop-e-preserved-goal, plain-all-loop-i-2-init-goal,
+    plain-all-loop-i-2-preserved-goal, plain-all-loop-i-init-goal, plain-all-loop-i-preserved-goal,
+    plain-all-loop-j-preserved-goal, plain-all-loop-solve-init-goal, plain-all-loop-solve-preserved-goal,
+    plain-all-returns-goal, plain-matrix-loop-i-preserved-goal, plain-mul-loop-r-preserved-goal,
+    plain-set-returns-goal, simd-all-loop-c-preserved-goal, simd-all-loop-e-init-goal,
+    simd-all-loop-e-preserved-goal, simd-all-loop-i-2-init-goal, simd-all-loop-i-2-preserved-goal,
+    simd-all-loop-i-init-goal, simd-all-loop-i-preserved-goal, simd-all-loop-solve-init-goal,
+    simd-all-loop-solve-preserved-goal, simd-all-returns-goal, simd-column-returns-goal,
+    simd-load-returns-goal, simd-splat-returns-goal, simd-store-returns-goal
+from Rattle.pose.specs.Lemmas.Source use
+    1·0, all_done, body_done, bone_done, bound, child_is, dot_is, entry, filled, local_is, mixed_is, own_is,
+    pose_stored, quarter_is, root_is, rotated, same_arrays, same_entry, scale_is, set_holds, share_is,
+    sign_is, skin_done, skin_stored, skinned_is, solve_done, third_is, unit_is
+from Rattle.pose.specs.Lemmas.Vectors use
+    Row, below_zero, child_row, column_row, four_more, fours, loaded_row, locals_are, root_row, row_get,
+    same_row, skin_row, stored_row, sum_row, summed, times_row
+from Rattle.pose.specs.Plan use Arrays, Env, eval, turns, value
+from Rattle.pose.specs.Source use
+    Given, Held, Holds, Is, Reals, bodies, covered, in_bone, in_skin, multiplied, posed, solved, stored
+from RattleGenerated.Prelude use Some
+from RattleIeee.Arithmetic use add, div, mul, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, binary32, canonicalize, neg
+from RattleSep.Proofs.Floats use rounded_same
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.pose.specs.Pose as Pose
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- `plain`
+
+pub plain-set-returns {𝓁} : plain-set-returns-goal {𝓁}
+plain-set-returns known x holds =
+    let bits : _ ≡ known.args.value = known.to_bits.ensures.value in
+    let put : known.args.to.new ≡ _ = known.end-to ∙ ap (native.List.set known.args.to.old known.args.at) known.from_bits-to.ensures.value in
+    rw (put) (set_holds known.args.to.old known.args.at _ x known.args.value known.requires bits holds)
+
+pub plain-matrix-loop-i-preserved {𝓁} : plain-matrix-loop-i-preserved-goal {𝓁}
+plain-matrix-loop-i-preserved known x holds j below =
+    filled known.loop-i.m known.loop-i.i known.get-m.result (λ j. x (known.args.at + j))
+      (bound known.loop-i.m known.loop-i.i known.element-m.is) (known.get-m.ensures.value x holds)
+      (known.loop-i.invariant x holds) j (omega (below, known.i.is))
+
+pub plain-mul-loop-r-preserved {𝓁} : plain-mul-loop-r-preserved-goal {𝓁}
+plain-mul-loop-r-preserved known f g is_f is_g n below =
+    let r = known.loop-r.r in let c = known.loop-c.c in
+    let row : r < 4 = known.loop-r-test.is in let column : c < 4 = known.loop-c-test.is in
+    let value =
+        entry f g c r _ _ _ _ _ _ _ _ row (same_entry known.element-a.is (is_f _ (omega row)))
+          (same_entry known.element-a-2.is (is_f _ (omega row))) (same_entry known.element-a-3.is (is_f _ (omega row)))
+          (same_entry known.element-a-4.is (is_f _ (omega row))) (same_entry known.element-b.is (is_g _ (omega column)))
+          (same_entry known.element-b-2.is (is_g _ (omega column)))
+          (same_entry known.element-b-3.is (is_g _ (omega column)))
+          (same_entry known.element-b-4.is (is_g _ (omega column))) in
+    filled known.loop-r.o (c * 4 + r) _ (multiplied f g) (bound known.loop-r.o (c * 4 + r) known.element-o.is) value
+      (known.loop-r.invariant f g is_f is_g) n (omega (below, known.r.is))
+
+-- ---- `all`
+
+pub plain-all-loop-e-init {𝓁} : plain-all-loop-e-init-goal {𝓁}
+unfolding turns
+plain-all-loop-e-init known = (omega, λ env x given held. held)
+
+pub plain-all-loop-solve-init {𝓁} : plain-all-loop-solve-init-goal {𝓁}
+unfolding turns
+plain-all-loop-solve-init known = (omega, known.loop-e.invariant.1)
+
+pub plain-all-loop-i-init {𝓁} : plain-all-loop-i-init-goal {𝓁}
+unfolding turns
+plain-all-loop-i-init known = (omega, known.loop-solve.invariant.1)
+
+pub plain-all-loop-solve-preserved {𝓁} : plain-all-loop-solve-preserved-goal {𝓁}
+plain-all-loop-solve-preserved known =
+    let all : known.loop-i.i ≡ 50 = omega (known.loop-i.invariant.0, known.loop-i-test.is) in
+    (omega (known.solve.is, known.loop-solve-test.is), λ env x given held.
+      same_arrays (solve_done env x _ _ _ _ known.solve.is all) (known.loop-i.invariant.1 env x given held))
+
+pub plain-all-loop-i-2-init {𝓁} : plain-all-loop-i-2-init-goal {𝓁}
+unfolding turns
+plain-all-loop-i-2-init known =
+    let all : known.loop-solve.solve ≡ known.args.solves =
+        omega (known.loop-solve.invariant.0, known.loop-solve-test.is) in
+    (omega, λ env x given held.
+      same_arrays (ap (solved env x known.loop-e.e) all) (known.loop-solve.invariant.1 env x given held))
+
+pub plain-all-loop-e-preserved {𝓁} : plain-all-loop-e-preserved-goal {𝓁}
+plain-all-loop-e-preserved known =
+    let all : known.loop-i-2.i ≡ 50 = omega (known.loop-i-2.invariant.0, known.loop-i-2-test.is) in
+    (omega (known.e.is, known.loop-e-test.is), λ env x given held.
+      same_arrays (body_done env x _ _ _ _ given.times known.e.is all)
+        (known.loop-i-2.invariant.1 env x given held))
+
+pub plain-all-returns {𝓁} : plain-all-returns-goal {𝓁}
+plain-all-returns known env x given held =
+    let all : known.loop-e.e ≡ 14 = omega (known.loop-e.invariant.0, known.loop-e-test.is) in
+    rw (known.end-w, known.end-out)
+      (same_arrays (all_done env x _ all) (known.loop-e.invariant.1 env x given held))
+
+pub plain-all-loop-j-preserved {𝓁} : plain-all-loop-j-preserved-goal {𝓁}
+plain-all-loop-j-preserved known env x given held n below =
+    let e = known.loop-e.e in let i = known.loop-i.i in let j = known.loop-j.j in
+    let env' = in_bone env e known.loop-solve.solve i in let y = posed env x e known.loop-solve.solve i in
+    let before = known.loop-i.invariant.1 env x given held in
+    let k : known.k.result ≡ eval env' y Pose.k =
+        share_is env' y e known.args.t _ _ refl given.time known.new.ensures.value known.k.is in
+    let quarter = quarter_is env' y e i refl refl in
+    let first : i * 4 ≡ i * 4 + 0 = omega in
+    let d =
+        known.d.is
+        ∙ dot_is env' y (Pose.quarter Pose.a) (Pose.quarter Pose.b) _ _ _ _ _ _ _ _
+            (quarter Pose.a 0 _ _ first (known.get.ensures.value _ before.a-held))
+            (quarter Pose.a 1 _ _ refl (known.get-3.ensures.value _ before.a-held))
+            (quarter Pose.a 2 _ _ refl (known.get-5.ensures.value _ before.a-held))
+            (quarter Pose.a 3 _ _ refl (known.get-7.ensures.value _ before.a-held))
+            (quarter Pose.b 0 _ _ first (known.get-2.ensures.value _ before.b-held))
+            (quarter Pose.b 1 _ _ refl (known.get-4.ensures.value _ before.b-held))
+            (quarter Pose.b 2 _ _ refl (known.get-6.ensures.value _ before.b-held))
+            (quarter Pose.b 3 _ _ refl (known.get-8.ensures.value _ before.b-held)) in
+    let chosen : known.if-d-lt0.s
+            ≡ cond (lt known.d.result (value 0)) (canonicalize (neg known.k.result)) known.k.result =
+        elim known.if-d-lt0.branch [
+          | inl it ↦ rw (it.if-d-lt0.is) (it.s-is ∙ it.s.is)
+          | inr it ↦ rw (it.if-d-lt0.is) it.s-is
+        ] in
+    let s = sign_is env' y _ _ _ d k chosen in
+    let value =
+        mixed_is env' y j _ _ _ _ (quarter Pose.a j _ _ refl (known.get-9.ensures.value _ before.a-held))
+          (quarter Pose.b j _ _ refl (known.get-10.ensures.value _ before.b-held)) k s in
+    filled known.loop-j.q j _ (λ n. eval env' y (Pose.mixed n)) (bound known.loop-j.q j known.element-q.is) value
+      (known.loop-j.invariant env x given held) n (omega (below, known.j.is))
+
+pub plain-all-loop-i-preserved {𝓁} : plain-all-loop-i-preserved-goal {𝓁}
+plain-all-loop-i-preserved known =
+    let e = known.loop-e.e in let i = known.loop-i.i in let solve = known.loop-solve.solve in
+    (omega (known.i.is, known.loop-i-test.is), λ env x given held.
+      let env' = in_bone env e solve i in let y = posed env x e solve i in
+      let before = known.loop-i.invariant.1 env x given held in
+      let mixed = known.loop-j.invariant env x given held in
+      let done : 4 ≤ known.loop-j.j = known.loop-j-test.is in
+      let q0 = same_entry known.element-q.is (mixed 0 (omega done)) in
+      let q1 = same_entry known.element-q-2.is (mixed 1 (omega done)) in
+      let q2 = same_entry known.element-q-3.is (mixed 2 (omega done)) in
+      let q3 = same_entry known.element-q-4.is (mixed 3 (omega done)) in
+      let l : known.l.result ≡ eval env' y Pose.scale =
+          known.l.is ∙ ap (div binary32 1·0) known.sqrt.ensures.value
+          ∙ scale_is env' y _ (dot_is env' y Pose.mixed Pose.mixed _ _ _ _ _ _ _ _ q0 q1 q2 q3 q0 q1 q2 q3) in
+      let third = third_is env' y e i refl refl Pose.p in
+      let times : Float → Float = λ q. mul binary32 q known.l.result in
+      let rotation :
+          Is
+            (rotated (times known.element-q.value) (times known.element-q-2.value) (times known.element-q-3.value)
+              (times known.element-q-4.value) known.get-11.result known.get-12.result known.get-13.result)
+            (λ n. eval env' y (get_or Pose.local n Pose.0·0)) =
+          local_is env' y _ _ _ _ _ _ _ (unit_is env' y 0 _ _ q0 l) (unit_is env' y 1 _ _ q1 l)
+            (unit_is env' y 2 _ _ q2 l) (unit_is env' y 3 _ _ q3 l)
+            (third 0 _ _ (omega) (known.get-11.ensures.value _ before.p-held))
+            (third 1 _ _ refl (known.get-12.ensures.value _ before.p-held))
+            (third 2 _ _ refl (known.get-13.ensures.value _ before.p-held)) in
+      let m : Is known.large_term.result (λ n. eval env' y (get_or Pose.local n Pose.0·0)) =
+          subst (λ m. Is m (λ n. eval env' y (get_or Pose.local n Pose.0·0))) (sym known.large_term.is) rotation in
+      let up : env.wholes i ≡ known.up.result =
+          given.parents i _ known.element-parent.is ∙ sym known.cast_unsigned.ensures.value ∙ sym known.up.is in
+      let world : Is known.if-up-lt50.world (λ n. eval env' y (Pose.world n)) =
+          elim known.if-up-lt50.branch [
+            | inl it ↦
+              rw (it.world-is)
+                (child_is env' y e i refl refl _ _ _ up it.if-up-lt50.is refl
+                  (it.mul-world.ensures.value _ _ (it.matrix.ensures.value _ before.w-held) m))
+            | inr it ↦ rw (it.world-is) (root_is env' y e i refl refl _ _ up it.if-up-lt50.is m)
+          ] in
+      let put = known.put.ensures.value _ (y Pose.w) world before.w-held in
+      same_arrays (bone_done env x e solve i _ known.i.is)
+        (pose_stored env' y _ _ _ _ _ _ _ _ before (own_is env' y e i refl refl _ refl) put))
+
+pub plain-all-loop-i-2-preserved {𝓁} : plain-all-loop-i-2-preserved-goal {𝓁}
+plain-all-loop-i-2-preserved known = 
+    let e = known.loop-e.e in let i = known.loop-i-2.i in let solves = known.args.solves in
+    (omega (known.i.is, known.loop-i-2-test.is), λ env x given held.
+      let env' = in_skin env e i in let y = covered env x e solves i in
+      let before = known.loop-i-2.invariant.1 env x given held in
+      let w : Is known.matrix-2.result _ = known.matrix-2.ensures.value (y Pose.w) before.w-held in
+      let inv : Is known.matrix-3.result _ = known.matrix-3.ensures.value (y Pose.inv) before.inv-held in
+      let product = known.mul.ensures.value _ _ w inv in
+      let skinned = skinned_is env' y e i refl refl _ _ _ known.at.is refl product in
+      let put = known.put-2.ensures.value _ (y Pose.out) skinned before.out-held in
+      same_arrays (skin_done env x e solves i _ known.i.is)
+        (skin_stored env' y _ _ _ _ _ _ _ _ before (own_is env' y e i refl refl _ known.at.is) put))
+
+-- ---- `simd`
+
+pub simd-load-returns {𝓁} : simd-load-returns-goal {𝓁}
+simd-load-returns known x holds =
+    loaded_row known.args.s.now known.from_slice_unchecked.result known.args.at x known.requires
+      (known.from_slice_unchecked.ensures.value ∙ ap (native.List.take 4) known.index.ensures.value) holds
+
+pub simd-store-returns {𝓁} : simd-store-returns-goal {𝓁}
+simd-store-returns known f x row holds =
+    let part = known.index.ensures.value in
+    let written : known.args.s.new ≡ _ = known.end-s ∙ part.1
+        ∙ ap (λ l. (native.List.take known.args.at known.args.s.old) ++ l)
+            (known.end-value ∙ known.copy_to_slice_unchecked.ensures.value
+              ∙ ap (λ l. known.args.v ++ native.List.drop 4 l) part.0) in
+    stored_row known.args.s.old known.args.v known.args.s.new known.args.at f x known.requires written row holds
+
+pub simd-splat-returns {𝓁} : simd-splat-returns-goal {𝓁}
+unfolding native.List.replicate
+simd-splat-returns known =
+    let lane : canonicalize known.from_bits.result ≡ known.args.x =
+        ap canonicalize known.from_bits.ensures.value ∙ known.to_bits.ensures.value in
+    ap (std.List.map canonicalize) known.splat.ensures.value ∙ λ k. lane k ∷ lane k ∷ lane k ∷ lane k ∷ []
+
+pub simd-column-returns {𝓁} : simd-column-returns-goal {𝓁}
+simd-column-returns known f g h k m0 m1 m2 m3 =
+    column_row _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ f g h k known.args.x known.args.y known.args.z known.args.v
+      known.mul.ensures.value known.mul-2.ensures.value known.add.ensures.value known.mul-3.ensures.value
+      known.add-2.ensures.value known.mul-4.ensures.value known.add-3.ensures.value known.splat.ensures.value
+      known.splat-2.ensures.value known.splat-3.ensures.value known.splat-4.ensures.value m0 m1 m2 m3
+
+-- ---- `all`
+
+pub simd-all-loop-e-init {𝓁} : simd-all-loop-e-init-goal {𝓁}
+unfolding turns
+simd-all-loop-e-init known = (omega, λ env x given held. held)
+
+pub simd-all-loop-solve-init {𝓁} : simd-all-loop-solve-init-goal {𝓁}
+unfolding turns
+simd-all-loop-solve-init known = (omega, known.loop-e.invariant.1)
+
+pub simd-all-loop-i-init {𝓁} : simd-all-loop-i-init-goal {𝓁}
+unfolding turns
+simd-all-loop-i-init known = (omega, known.loop-solve.invariant.1)
+
+pub simd-all-loop-solve-preserved {𝓁} : simd-all-loop-solve-preserved-goal {𝓁}
+simd-all-loop-solve-preserved known =
+    let all : known.loop-i.i ≡ 50 = omega (known.loop-i.invariant.0, known.loop-i-test.is) in
+    (omega (known.solve.is, known.loop-solve-test.is), λ env x given held.
+      same_arrays (solve_done env x _ _ _ _ known.solve.is all) (known.loop-i.invariant.1 env x given held))
+
+pub simd-all-loop-i-2-init {𝓁} : simd-all-loop-i-2-init-goal {𝓁}
+unfolding turns
+simd-all-loop-i-2-init known =
+    let all : known.loop-solve.solve ≡ known.args.solves =
+        omega (known.loop-solve.invariant.0, known.loop-solve-test.is) in
+    (omega, λ env x given held.
+      same_arrays (ap (solved env x known.loop-e.e) all) (known.loop-solve.invariant.1 env x given held))
+
+pub simd-all-loop-e-preserved {𝓁} : simd-all-loop-e-preserved-goal {𝓁}
+simd-all-loop-e-preserved known =
+    let all : known.loop-i-2.i ≡ 50 = omega (known.loop-i-2.invariant.0, known.loop-i-2-test.is) in
+    (omega (known.e.is, known.loop-e-test.is), λ env x given held.
+      same_arrays (body_done env x _ _ _ _ given.times known.e.is all)
+        (known.loop-i-2.invariant.1 env x given held))
+
+pub simd-all-returns {𝓁} : simd-all-returns-goal {𝓁}
+simd-all-returns known env x given held =
+    let all : known.loop-e.e ≡ 14 = omega (known.loop-e.invariant.0, known.loop-e-test.is) in
+    rw (known.end-w, known.end-out)
+      (same_arrays (all_done env x _ all) (known.loop-e.invariant.1 env x given held))
+
+pub simd-all-loop-i-preserved {𝓁} : simd-all-loop-i-preserved-goal {𝓁}
+simd-all-loop-i-preserved known =
+    let e = known.loop-e.e in let i = known.loop-i.i in let solve = known.loop-solve.solve in
+    (omega (known.i.is, known.loop-i-test.is), λ env x given held.
+      let env' = in_bone env e solve i in let y = posed env x e solve i in
+      let V : _ → Float = eval env' y in
+      let before = known.loop-i.invariant.1 env x given held in
+      let k : known.k.result ≡ V Pose.k =
+          share_is env' y e known.args.t _ _ refl given.time known.new.ensures.value known.k.is in
+      let qa : (j : ℕ) → y Pose.a (i * 4 + j) ≡ V (Pose.quarter Pose.a j) =
+          λ j. quarter_is env' y e i refl refl Pose.a j _ _ refl refl in
+      let qb : (j : ℕ) → y Pose.b (i * 4 + j) ≡ V (Pose.quarter Pose.b j) =
+          λ j. quarter_is env' y e i refl refl Pose.b j _ _ refl refl in
+      let ra : Reals = λ j. y Pose.a (i * 4 + j) in let rb : Reals = λ j. y Pose.b (i * 4 + j) in
+      let a : Row known.load.result ra = known.load.ensures.value (y Pose.a) before.a-held in
+      let b : Row known.load-2.result rb = known.load-2.ensures.value (y Pose.b) before.b-held in
+      let ab = times_row _ _ _ ra rb known.mul.ensures.value a b in
+      let d : canonicalize known.reduce_sum-d.result ≡ V (Pose.dot (Pose.quarter Pose.a) (Pose.quarter Pose.b)) =
+          known.reduce_sum-d.ensures.value
+          ∙ summed known.mul.result (λ j. mul binary32 (ra j) (rb j)) _
+              (rounded_same binary32 _ (known.mul.range-lanes 0 omega).0) ab
+          ∙ dot_is env' y (Pose.quarter Pose.a) (Pose.quarter Pose.b) _ _ _ _ _ _ _ _ (qa 0) (qa 1) (qa 2) (qa 3)
+              (qb 0) (qb 1) (qb 2) (qb 3) in
+      let chosen : known.if-d-lt0.g
+              ≡ cond (lt known.reduce_sum-d.result (value 0)) (canonicalize (neg known.k.result)) known.k.result =
+          elim known.if-d-lt0.branch [
+            | inl it ↦ rw (it.if-d-lt0.is) (it.g-is ∙ it.g.is)
+            | inr it ↦ rw (it.if-d-lt0.is) it.g-is
+          ] in
+      let g : known.if-d-lt0.g ≡ V Pose.s =
+          sign_is env' y (canonicalize known.reduce_sum-d.result) known.k.result known.if-d-lt0.g d k
+            (rw (below_zero known.reduce_sum-d.result) chosen) in
+      let part : Reals → Float → Reals = λ f v j. mul binary32 (f j) v in
+      let rest = sub binary32 1·0 known.k.result in
+      let qa' = times_row _ _ _ ra (λ _. rest) known.mul-2.ensures.value a known.splat.ensures.value in
+      let qb' = times_row _ _ _ rb (λ _. known.if-d-lt0.g) known.mul-3.ensures.value b known.splat-2.ensures.value in
+      let mixed : (j : ℕ) → add binary32 (part ra rest j) (part rb known.if-d-lt0.g j) ≡ V (Pose.mixed j) =
+          λ j. mixed_is env' y j _ _ _ _ (qa j) (qb j) k g in
+      let q : Row known.add-q.result (λ j. V (Pose.mixed j)) =
+          same_row _ (λ j. add binary32 (part ra rest j) (part rb known.if-d-lt0.g j)) (λ j. V (Pose.mixed j))
+            (sum_row _ _ _ (part ra rest) (part rb known.if-d-lt0.g) known.add-q.ensures.value qa' qb')
+            (mixed 0) (mixed 1) (mixed 2) (mixed 3) in
+      let m : Reals = λ j. V (Pose.mixed j) in
+      let squares = times_row _ _ _ m m known.mul-4.ensures.value q q in
+      let norm : known.new-2.result ≡ V (Pose.dot Pose.mixed Pose.mixed) =
+          known.new-2.ensures.value ∙ known.reduce_sum.ensures.value
+          ∙ summed known.mul-4.result (λ j. mul binary32 (m j) (m j)) _
+              (rounded_same binary32 _ (known.mul-4.range-lanes 0 omega).0) squares
+          ∙ dot_is env' y Pose.mixed Pose.mixed _ _ _ _ _ _ _ _ refl refl refl refl refl refl refl refl in
+      let l : div binary32 1·0 known.sqrt.result ≡ V Pose.scale =
+          ap (div binary32 1·0) known.sqrt.ensures.value ∙ scale_is env' y _ norm in
+      let units : Reals = λ j. mul binary32 (m j) (div binary32 1·0 known.sqrt.result) in
+      let u : Row known.mul-5.result units =
+          times_row _ _ _ m (λ _. div binary32 1·0 known.sqrt.result) known.mul-5.ensures.value q
+            known.splat-3.ensures.value in
+      let lane : (j : ℕ) (v : Float) → j < 4 → get_elem? known.to_array-u.result j ≡ std.Option.some v
+              → canonicalize v ≡ V (Pose.unit j) =
+          λ j v below found.
+            row_get known.mul-5.result units j v u below
+              (ap (λ (l : List Float). get_elem? l j) (sym known.to_array-u.ensures.value) ∙ found)
+            ∙ unit_is env' y j _ _ refl l in
+      let u0 = known.new-3.ensures.value ∙ lane 0 _ omega known.element-u.is in
+      let u1 = known.new-4.ensures.value ∙ lane 1 _ omega known.element-u-2.is in
+      let u2 = known.new-5.ensures.value ∙ lane 2 _ omega known.element-u-3.is in
+      let u3 = known.new-6.ensures.value ∙ lane 3 _ omega known.element-u-4.is in
+      let third = third_is env' y e i refl refl Pose.p in
+      let L = locals_are env' y e i refl refl known.new-3.result known.new-4.result known.new-5.result known.new-6.result
+          _ _ _ u0 u1 u2 u3 refl refl refl in
+      let up : env.wholes i ≡ known.up.result =
+          given.parents i _ known.element-parent.is ∙ sym known.cast_unsigned.ensures.value ∙ sym known.up.is in
+      let W : Reals = y Pose.w in
+      let world : Reals = λ n. V (Pose.world n) in
+      let first : i * 3 ≡ i * 3 + 0 = omega in
+      let done : Holds known.if-up-lt50.w (stored 16 known.at.result world W) =
+          elim known.if-up-lt50.branch [
+            | inl it ↦
+              let o = it.o.result in
+              let A : Reals = λ j. W (o + j) in let B : Reals = λ j. W (o + 4 + j) in
+              let C : Reals = λ j. W (o + 8 + j) in let D : Reals = λ j. W (o + 12 + j) in
+              let a = it.load-then-up-lt50.ensures.value W before.w-held in
+              let b = it.load-then-up-lt50-2.ensures.value W before.w-held in
+              let c = it.load-then-up-lt50-3.ensures.value W before.w-held in
+              let d = it.load-then-up-lt50-4.ensures.value W before.w-held in
+              let row = child_row env' y e i refl refl in
+              let low = it.if-up-lt50.is in let o_is = it.o.is in
+              let c0 = row 0 _ o _ _ _ _ _ up low o_is (it.column.ensures.value A B C D a b c d) (L 0 omega) (L 1 omega) (L 2 omega) (L 3 omega) in
+              let c1 = row 1 _ o _ _ _ _ _ up low o_is (it.column-then-up-lt50.ensures.value A B C D a b c d) (L 4 omega) (L 5 omega) (L 6 omega) (L 7 omega) in
+              let c2 = row 2 _ o _ _ _ _ _ up low o_is (it.column-then-up-lt50-2.ensures.value A B C D a b c d) (L 8 omega) (L 9 omega) (L 10 omega) (L 11 omega) in
+              let c3 = row 3 _ o _ _ _ _ _ up low o_is (it.column-then-up-lt50-3.ensures.value A B C D a b c d)
+                  (third 0 _ _ first (it.get.ensures.value _ before.p-held) ∙ L 12 omega)
+                  (third 1 _ _ refl (it.get-then-up-lt50.ensures.value _ before.p-held) ∙ L 13 omega)
+                  (third 2 _ _ refl (it.get-then-up-lt50-2.ensures.value _ before.p-held) ∙ L 14 omega) (L 15 omega) in
+              let s0 = it.store.ensures.value world W c0 before.w-held in
+              let s1 = it.store-then-up-lt50.ensures.value (λ n. world (4 + n)) _ c1 s0 in
+              let s2 = it.store-then-up-lt50-2.ensures.value (λ n. world (8 + n)) _ c2 s1 in
+              let s3 = it.store-then-up-lt50-3.ensures.value (λ n. world (12 + n)) _ c3 s2 in
+              rw (it.w-is) (fours _ known.at.result world W s3)
+            | inr it ↦
+              let row = root_row env' y e i refl refl in let high = it.if-up-lt50.is in
+              let c0 = row 0 _ _ _ _ _ _ up high it.four.ensures.value (L 0 omega) (L 1 omega) (L 2 omega) (L 3 omega) in
+              let c1 = row 1 _ _ _ _ _ _ up high it.four-else-up-lt50.ensures.value (L 4 omega) (L 5 omega) (L 6 omega) (L 7 omega) in
+              let c2 = row 2 _ _ _ _ _ _ up high it.four-else-up-lt50-2.ensures.value (L 8 omega) (L 9 omega) (L 10 omega) (L 11 omega) in
+              let c3 = row 3 _ _ _ _ _ _ up high it.four-else-up-lt50-3.ensures.value
+                  (third 0 _ _ first (it.get-else-up-lt50.ensures.value _ before.p-held) ∙ L 12 omega)
+                  (third 1 _ _ refl (it.get-else-up-lt50-2.ensures.value _ before.p-held) ∙ L 13 omega)
+                  (third 2 _ _ refl (it.get-else-up-lt50-3.ensures.value _ before.p-held) ∙ L 14 omega) (L 15 omega) in
+              let s0 = it.store-else-up-lt50.ensures.value world W c0 before.w-held in
+              let s1 = it.store-else-up-lt50-2.ensures.value (λ n. world (4 + n)) _ c1 s0 in
+              let s2 = it.store-else-up-lt50-3.ensures.value (λ n. world (8 + n)) _ c2 s1 in
+              let s3 = it.store-else-up-lt50-4.ensures.value (λ n. world (12 + n)) _ c3 s2 in
+              rw (it.w-is) (fours _ known.at.result world W s3)
+          ] in
+      same_arrays (bone_done env x e solve i _ known.i.is)
+        (pose_stored env' y _ _ _ _ _ _ _ _ before (own_is env' y e i refl refl _ known.at.is) done))
+
+pub simd-all-loop-c-preserved {𝓁} : simd-all-loop-c-preserved-goal {𝓁}
+simd-all-loop-c-preserved known =
+    let e = known.loop-e.e in let i = known.loop-i-2.i in let c = known.loop-c.c in let solves = known.args.solves in
+    (omega (known.c.is, known.loop-c-test.is), λ env x given held.
+      let env' = in_skin env e i in let y = covered env x e solves i in
+      let before = known.loop-i-2.invariant.1 env x given held in
+      let W : Reals = y Pose.w in let at = (e * 50 + i) * 16 in
+      let A : Reals = λ j. W (at + j) in let B : Reals = λ j. W (at + 4 + j) in
+      let C : Reals = λ j. W (at + 8 + j) in let D : Reals = λ j. W (at + 12 + j) in
+      let column = known.column-2.ensures.value A B C D (known.load-3.ensures.value W before.w-held)
+          (known.load-4.ensures.value W before.w-held) (known.load-5.ensures.value W before.w-held)
+          (known.load-6.ensures.value W before.w-held) in
+      let row = skin_row env' y e i refl refl c at _ _ _ _ _ _ refl known.f.is column
+          (known.get-2.ensures.value (y Pose.inv) before.inv-held) (known.get-3.ensures.value (y Pose.inv) before.inv-held)
+          (known.get-4.ensures.value (y Pose.inv) before.inv-held) (known.get-5.ensures.value (y Pose.inv) before.inv-held) in
+      let skinned : Reals = λ n. eval env' y (Pose.skinned n) in
+      let four = known.store-2.ensures.value (λ n. skinned (c * 4 + n)) _ row (known.loop-c.invariant.1 env x given held) in
+      let next : c * 4 + 4 ≡ known.c.result * 4 = omega known.c.is in
+      subst (λ (n : ℕ). Holds known.borrow-store-2.new (stored n at skinned (y Pose.out))) next
+        (subst (Holds known.borrow-store-2.new) (four_more (c * 4) at skinned (y Pose.out)) four))
+
+pub simd-all-loop-i-2-preserved {𝓁} : simd-all-loop-i-2-preserved-goal {𝓁}
+simd-all-loop-i-2-preserved known =
+    let e = known.loop-e.e in let i = known.loop-i-2.i in let solves = known.args.solves in
+    let all : known.loop-c.c * 4 ≡ 16 = omega (known.loop-c.invariant.0, known.loop-c-test.is) in
+    (omega (known.i.is, known.loop-i-2-test.is), λ env x given held.
+      let env' = in_skin env e i in let y = covered env x e solves i in
+      let before = known.loop-i-2.invariant.1 env x given held in
+      let put = subst
+          (λ (n : ℕ). Holds known.loop-c.out
+            (stored n ((e * 50 + i) * 16) (λ n. eval env' y (Pose.skinned n)) (y Pose.out)))
+          all (known.loop-c.invariant.1 env x given held) in
+      same_arrays (skin_done env x e solves i _ known.i.is)
+        (skin_stored env' y _ _ _ _ _ _ _ _ before (own_is env' y e i refl refl _ refl) put))

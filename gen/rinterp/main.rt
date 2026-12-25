@@ -1,0 +1,70 @@
+//! Runs one function of a program in the compiler's own MIR interpreter, once for each line of a file.
+//!
+//!     rinterp [--statics] CRATE CALLS MIR..        CALLS has lines like `sum_to 10`, with arguments as raw bits
+//!
+//! The libraries' statics are left out without `--statics`, so a call that needs one has no answer. So has one of over 2,000,000 steps.
+//! Prints one line for each call: the result's bits, or how the run ended.
+
+#![targets("x86_64-linux")]
+
+use base::ItemId;
+use interpreter::{Options, Outcome, Program};
+use limits::CompilationConfig;
+
+#[unconfined]
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    match run(&words) {
+        Ok(text) => print!("{text}"),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[unconfined]
+fn run(words: &[String]) -> Result<String, String> {
+    if words.len() < 3 {
+        return Err(String::from("usage: rinterp CRATE CALLS MIR.."));
+    }
+    let all_statics = words[0].as_str() == "--statics";
+    let words = if all_statics { &words[1..] } else { words };
+    let own = format!("{}::", words[0]);
+    let mut program = Program::new(CompilationConfig::default());
+    for path in &words[2..] {
+        let (functions, declarations) = rtm::read(path)?;
+        for (id, (name, function)) in functions {
+            program.add_function(id, name.as_str(), function);
+        }
+        for (id, (name, declaration)) in declarations {
+            // Each run would set up every static, which takes far longer than most calls.
+            if all_statics || !matches!(declaration.get(), mir::Declaration::Static(_)) || name.as_str().starts_with(own.as_str()) {
+                program.add_declaration(id, declaration);
+            }
+        }
+    }
+    let Ok(calls) = std::fs::read_to_string(words[1].as_str()) else {
+        return Err(String::from("error: can't read the calls"));
+    };
+    let mut options = Options::new();
+    options.limits.max_interpreted_steps = 2_000_000;
+    let mut out = String::new();
+    for line in calls.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else { continue };
+        let mut arguments = Vec::new();
+        for part in parts {
+            let Ok(bits) = part.parse::<u128>() else {
+                return Err(format!("error: `{part}` isn't a number"));
+            };
+            arguments.push(bits);
+        }
+        let entry = ItemId::root(&words[0]).child(name);
+        match program.run(entry, &arguments, &options).outcome() {
+            Outcome::Returned(bits) => out.push_str(&format!("{bits}\n")),
+            other => out.push_str(&format!("{other:?}\n")),
+        }
+    }
+    Ok(out)
+}

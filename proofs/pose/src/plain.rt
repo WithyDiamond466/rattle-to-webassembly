@@ -1,0 +1,185 @@
+//! A function that poses skeletons with 50 bones, 14 bodies in a call: two poses mixed, composed, multiplied by the parent and by the inverse bind.
+//!
+//! `frame` has no `requires`. It looks at the lengths and the parents once, and gives `false` if they don't fit.
+
+use std::num::MaybeNan;
+
+ghost { from Rattle.pose.specs.Plan use Arrays, Env, means };
+ghost { from Rattle.pose.specs.Pose use plan };
+ghost { from Rattle.pose.specs.Source use Given, Held, Holds, Is, Promise, Reals, multiplied, placed, stored };
+
+
+const N: usize = 50;
+const E: usize = 14;
+
+/// A float that may be a NaN, since nothing is known of the caller's numbers.
+type Real = MaybeNan<f32>;
+
+#[inline]
+#[total]
+fn get(from: &[f32], at: usize) -> Real
+    requires { at < length from.now }
+    ensures { (x : Reals) → Holds from.now x → result ≡ x at }
+{
+    Real::new(from[at])
+}
+
+#[inline]
+#[total]
+fn set(to: &mut [f32], at: usize, value: Real)
+    requires { at < length to.old }
+    ensures { (x : Reals) → Holds to.old x → Holds to.new (placed at value x) }
+{
+    to[at] = f32::from_bits(value.to_bits());
+}
+
+#[inline]
+#[total]
+fn matrix(from: &[f32], at: usize) -> [Real; 16]
+    requires { at + 16 ≤ length from.now }
+    ensures { (x : Reals) → Holds from.now x → Is result (λ j. x (at + j)) }
+{
+    let mut m: [Real; 16] = [0.0; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        m[i] = get(from, at + i);
+        i += 1;
+    }
+    m
+}
+
+#[inline]
+#[total]
+fn put(to: &mut [f32], at: usize, m: &[Real; 16])
+    requires { at + 16 ≤ length to.old }
+    ensures {
+        (f x : Reals) → Is m.now f → Holds to.old x
+            → Holds to.new (stored 16 at f x)
+    }
+{
+    let mut i = 0usize;
+    while i < 16 {
+        set(to, at + i, m[i]);
+        i += 1;
+    }
+}
+
+#[inline]
+#[total]
+fn mul(a: &[Real; 16], b: &[Real; 16]) -> [Real; 16]
+    ensures {
+        (f g : Reals) → Is a.now f → Is b.now g → Is result (multiplied f g)
+    }
+{
+    let mut o: [Real; 16] = [0.0; 16];
+    let mut c = 0usize;
+    while c < 4 {
+        let mut r = 0usize;
+        while r < 4 {
+            o[c * 4 + r] = a[r] * b[c * 4]
+                + a[4 + r] * b[c * 4 + 1]
+                + a[8 + r] * b[c * 4 + 2]
+                + a[12 + r] * b[c * 4 + 3];
+            r += 1;
+        }
+        c += 1;
+    }
+    o
+}
+
+#[inline]
+#[total]
+fn all(
+    a: &[f32],
+    b: &[f32],
+    p: &[f32],
+    parent: &[i32],
+    inv: &[f32],
+    w: &mut [f32],
+    out: &mut [f32],
+    t: Real,
+    solves: u32,
+)
+    requires poses { (200 ≤ length a.now) × (200 ≤ length b.now) × (150 ≤ length p.now) }
+    requires bones { (50 ≤ length parent.now) × (800 ≤ length inv.now) }
+    requires room { (11200 ≤ length w.old) × (11200 ≤ length out.old) }
+    ensures {
+        (env : Env) (x : Arrays) → Given parent.now t solves env → Held a.now b.now p.now inv.now w.old out.old x
+            → Held a.now b.now p.now inv.now w.new out.new (means env plan x)
+    }
+{
+    let mut e = 0usize;
+    while e < E {
+        let k = (t + Real::new(e as u16 as f32) * 0.07) % 1.0;
+        let mut solve = 0u32;
+        while solve < solves {
+            let mut i = 0usize;
+            while i < N {
+                let d = get(a, i * 4) * get(b, i * 4)
+                    + get(a, i * 4 + 1) * get(b, i * 4 + 1)
+                    + get(a, i * 4 + 2) * get(b, i * 4 + 2)
+                    + get(a, i * 4 + 3) * get(b, i * 4 + 3);
+                let s = if d < 0.0 { -k } else { k };
+                let mut q: [Real; 4] = [0.0; 4];
+                let mut j = 0usize;
+                while j < 4 {
+                    let one: Real = 1.0;
+                    q[j] = get(a, i * 4 + j) * (one - k) + get(b, i * 4 + j) * s;
+                    j += 1;
+                }
+                let one: Real = 1.0;
+                let l = one / (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                let (x, y, z, ww) = (q[0] * l, q[1] * l, q[2] * l, q[3] * l);
+                let (x2, y2, z2) = (x + x, y + y, z + z);
+                let m: [Real; 16] = [
+                    one - y * y2 - z * z2, x * y2 + ww * z2, x * z2 - ww * y2, 0.0,
+                    x * y2 - ww * z2, one - x * x2 - z * z2, y * z2 + ww * x2, 0.0,
+                    x * z2 + ww * y2, y * z2 - ww * x2, one - x * x2 - y * y2, 0.0,
+                    get(p, i * 3), get(p, i * 3 + 1), get(p, i * 3 + 2), 1.0,
+                ];
+                // A parent below 0 is a large number here, so one comparison finds both a root and a wrong number.
+                let up = parent[i].cast_unsigned() as usize;
+                let world = if up < N {
+                    mul(&matrix(w, (e * N + up) * 16), &m)
+                } else {
+                    m
+                };
+                put(w, (e * N + i) * 16, &world);
+                i += 1;
+            }
+            solve += 1;
+        }
+        let mut i = 0usize;
+        while i < N {
+            let at = (e * N + i) * 16;
+            put(out, at, &mul(&matrix(w, at), &matrix(inv, i * 16)));
+            i += 1;
+        }
+        e += 1;
+    }
+}
+
+/// Whatever the arguments are, this never reads or writes outside them, never panics, and ends.
+#[total]
+pub fn frame(
+    a: &[f32],
+    b: &[f32],
+    p: &[f32],
+    parent: &[i32],
+    inv: &[f32],
+    w: &mut [f32],
+    out: &mut [f32],
+    t: f32,
+    solves: u32,
+) -> bool
+    ensures { Promise a.now b.now p.now parent.now inv.now w.old out.old t solves result w.new out.new }
+{
+    if a.len() < N * 4 || b.len() < N * 4 || p.len() < N * 3 || parent.len() < N {
+        return false;
+    }
+    if inv.len() < N * 16 || w.len() < E * N * 16 || out.len() < E * N * 16 {
+        return false;
+    }
+    all(a, b, p, parent, inv, w, out, Real::new(t), solves);
+    true
+}

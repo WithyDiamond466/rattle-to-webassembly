@@ -1,0 +1,80 @@
+//! Compiles functions of a crate's MIR to WebAssembly. UNPROVED.
+//!
+//!     rwasm [OPTION].. OUTPUT.wasm CRATE NAME[,NAME].. MIR..
+//!
+//! `--trap` makes each statement that isn't supported stop the program, and names it. The others
+//! change how code is made faster, to measure it: `--no-share`, `--no-hoist`, `--no-narrow` and
+//! `--no-stack` leave a way out. `--select` adds one that made the pose maths slower.
+//!
+//! `--stack=KIB` is the size of the stack, 1024 if nobody says.
+
+#![targets("x86_64-linux")]
+
+#[unconfined]
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = run(&words) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+#[unconfined]
+fn run(all: &[String]) -> Result<(), String> {
+    let mut may_trap = false;
+    let mut options = wasmgen::Options {
+        shares: true,
+        hoists: true,
+        narrows: true,
+        stacks: true,
+        selects: false,
+    };
+    let (mut words, mut stack): (Vec<String>, u32) = (Vec::new(), 1024);
+    for word in all {
+        match word.as_str() {
+            "--trap" => may_trap = true,
+            "--no-share" => options.shares = false,
+            "--no-hoist" => options.hoists = false,
+            "--no-narrow" => options.narrows = false,
+            "--no-stack" => options.stacks = false,
+            "--select" => options.selects = true,
+            other if let Some(size) = other.strip_prefix("--stack=") => match size.parse() {
+                Ok(size) if 64 <= size && size <= 1 << 20 => stack = size,
+                _ => return Err(String::from("error: the stack has from 64 to 1048576 KiB")),
+            },
+            other if other.starts_with("--") => return Err(format!("error: no option {other}")),
+            _ => words.push(word.clone()),
+        }
+    }
+    if words.len() < 4 {
+        return Err(String::from("usage: rwasm [OPTION].. OUTPUT.wasm CRATE NAME[,NAME].. MIR.."));
+    }
+    let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    let (mut exposed, mut foreign) = (Vec::new(), Vec::new());
+    for path in &words[3..] {
+        let (mut own, mut more) = rtm::read(path)?;
+        functions.append(&mut own);
+        declarations.append(&mut more);
+        let (mut own, mut names) = rtm::read_links(path)?;
+        exposed.append(&mut own);
+        foreign.append(&mut names);
+    }
+    let exports: Vec<String> = words[2].split(',').map(|name| String::from(name)).collect();
+    let mut traps = Vec::new();
+    let noted = if may_trap { Some(&mut traps) } else { None };
+    let program = wasmgen::Program {
+        functions: &functions,
+        declarations: &declarations,
+        exposed: &exposed,
+        foreign: &foreign,
+        stack: stack << 10,
+    };
+    let bytes = wasmgen::compile(&words[1], &exports, &program, noted, options)?;
+    for trap in &traps {
+        eprintln!("note: this stops the program: {trap}");
+    }
+    match std::fs::write(words[0].as_str(), &bytes) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(format!("error: can't write {}", words[0])),
+    }
+}

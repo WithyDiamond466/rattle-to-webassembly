@@ -1,0 +1,189 @@
+-- The plan of `plain::frame`. The proof of its contract compares it with the source, and the checker with the module.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌%◌, ◌/◌
+from Rattle.pose.specs.Plan use
+    Array, Job, Num, Plan, Term, Write, bits, done, each, fetch, from_num, given, if_below, if_less, lit, minus, negate,
+    one, plus, product, quotient, read, remainder, root, term, two, writes
+from native.List use get_or
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+
+-- The arguments: each array's address and length, then `t` and `solves`. Then the counters.
+abbrev pub a : ℕ
+a = 0
+abbrev pub b : ℕ
+b = 2
+abbrev pub p : ℕ
+p = 4
+abbrev pub parent : ℕ
+parent = 6
+abbrev pub inv : ℕ
+inv = 8
+abbrev pub w : ℕ
+w = 10
+abbrev pub out : ℕ
+out = 12
+abbrev pub t : ℕ
+t = 14
+abbrev pub solves : ℕ
+solves = 15
+abbrev pub e : ℕ
+e = 16
+abbrev pub solve : ℕ
+solve = 17
+abbrev pub i : ℕ
+i = 18
+abbrev pub c : ℕ
+c = 19
+
+abbrev pub sum : Term → Term → Term
+sum = two plus
+abbrev pub less : Term → Term → Term
+less = two minus
+abbrev pub times : Term → Term → Term
+times = two product
+
+abbrev pub 0·0 : Term
+0·0 = bits 0
+abbrev pub 1·0 : Term
+1·0 = bits 0x3f800000
+
+-- ---- The first loop's body: the mixed pose as a matrix, times the parent's
+
+-- The float at 4i + j, and at 3i + j.
+abbrev pub quarter : ℕ → ℕ → Term
+quarter x j = read x (term 4 i (lit j))
+
+abbrev pub third : ℕ → ℕ → Term
+third x j = read x (term 3 i (lit j))
+
+abbrev pub k : Term
+k = two remainder (sum (given t) (times (from_num (term 1 e (lit 0))) (bits 0x3d8f5c29))) 1·0
+
+abbrev pub dot : (ℕ → Term) → (ℕ → Term) → Term
+dot x y = sum (sum (sum (times (x 0) (y 0)) (times (x 1) (y 1))) (times (x 2) (y 2))) (times (x 3) (y 3))
+
+abbrev pub s : Term
+s = if_below (dot (quarter a) (quarter b)) 0·0 (one negate k) k
+
+abbrev pub mixed : ℕ → Term
+mixed j = sum (times (quarter a j) (less 1·0 k)) (times (quarter b j) s)
+
+abbrev pub scale : Term
+scale = two quotient 1·0 (one root (dot mixed mixed))
+
+abbrev pub unit : ℕ → Term
+unit j = times (mixed j) scale
+
+abbrev pub local : List Term
+local =
+    let x = unit 0 in let y = unit 1 in let z = unit 2 in let r = unit 3 in
+    let x2 = sum x x in let y2 = sum y y in let z2 = sum z z in
+    less (less 1·0 (times y y2)) (times z z2) ∷ sum (times x y2) (times r z2) ∷ less (times x z2) (times r y2) ∷ 0·0
+    ∷ less (times x y2) (times r z2) ∷ less (less 1·0 (times x x2)) (times z z2) ∷ sum (times y z2) (times r x2) ∷ 0·0
+    ∷ sum (times x z2) (times r y2) ∷ less (times y z2) (times r x2) ∷ less (less 1·0 (times x x2)) (times y y2) ∷ 0·0
+    ∷ third p 0 ∷ third p 1 ∷ third p 2 ∷ 1·0 ∷ []
+
+-- ---- Products of matrices, column by column
+
+abbrev pub multiply : (ℕ → Term) → (ℕ → Term) → ℕ → Term
+multiply x y n =
+    let r = n % 4 in let c = n / 4 * 4 in
+    sum (sum (sum (times (x r) (y c)) (times (x (4 + r)) (y (c + 1)))) (times (x (8 + r)) (y (c + 2))))
+      (times (x (12 + r)) (y (c + 3)))
+
+-- The float at 16 (50 e + n) + j, for a bone n that is given as 16 n + j.
+abbrev pub bone : (ℕ → Num) → ℕ → ℕ → Term
+bone n x j = read x (term 800 e (n j))
+
+abbrev pub own : ℕ → Num
+own j = term 16 i (lit j)
+
+abbrev pub above : ℕ → Num
+above j = fetch 16 (term 1 i (lit 0)) (lit j)
+
+abbrev pub world : ℕ → Term
+world j =
+    let m : ℕ → Term = λ n. get_or local n 0·0 in
+    if_less (fetch 1 (term 1 i (lit 0)) (lit 0)) (lit 50) (multiply (bone above w) m j) (m j)
+
+abbrev pub skinned : ℕ → Term
+skinned = multiply (bone own w) λ j. read inv (own j)
+
+-- Sixteen floats for the bone i of the body e.
+abbrev pub sixteen : ℕ → (ℕ → Term) → (left j : ℕ) → List Write
+sixteen x f zero j = []
+sixteen x f (suc left) j =
+    record { array = x; index = term 800 e (own j); term = f j } ∷ sixteen x f left (j + 1)
+
+-- One bone of the pose, and one of the skinned pose. Then all bones of each, and one body.
+abbrev pub posed : Plan
+posed = writes (sixteen w world 16 0) done
+
+abbrev pub covered : Plan
+covered = writes (sixteen out skinned 16 0) done
+
+abbrev pub bones : Plan
+bones = each i (lit 50) posed done
+
+abbrev pub skins : Plan
+skins = each i (lit 50) covered done
+
+abbrev pub body : Plan
+body = each solve (term 1 solves (lit 0)) bones skins
+
+abbrev pub plan : Plan
+plan = each e (lit 14) body done
+
+abbrev pub array : ℕ → ℕ → Array
+array x n = record { address = x; length = x + 1; least = n; written = false }
+
+-- The types' bytes in WebAssembly.
+abbrev pub i32 : ℕ
+i32 = 0x7f
+abbrev pub f32 : ℕ
+f32 = 0x7d
+
+-- `simd::frame` gives the same numbers. It stores the skinned pose column by column, c, and four floats at once.
+abbrev pub skinned_column : ℕ → Term
+skinned_column r =
+    let factor : ℕ → Term = λ n. read inv (term 16 i (term 4 c (lit n))) in
+    let part : ℕ → Term = λ n. times (bone own w (4 * n + r)) (factor n) in
+    sum (sum (sum (part 0) (part 1)) (part 2)) (part 3)
+
+abbrev pub column_index : ℕ → Num
+column_index r = term 800 e (term 16 i (term 4 c (lit r)))
+
+abbrev pub column_write : ℕ → Write
+column_write r = record { array = out; index = column_index r; term = skinned_column r }
+
+abbrev pub columns : Plan
+columns =
+    each c (lit 4) (writes (column_write 0 ∷ column_write 1 ∷ column_write 2 ∷ column_write 3 ∷ []) done) done
+
+abbrev pub vector_plan : Plan
+vector_plan =
+    each e (lit 14) (each solve (term 1 solves (lit 0)) bones (each i (lit 50) columns done)) done
+
+abbrev pub w_array : Array
+w_array = record (array w 11200) { written = true }
+
+abbrev pub out_array : Array
+out_array = record (array out 11200) { written = true }
+
+abbrev pub pose : Job
+pose = record {
+  takes = i32 ∷ i32 ∷ i32 ∷ i32 ∷ i32 ∷ i32 ∷ i32 ∷ i32 ∷ i32 ∷ i32 ∷ i32 ∷ i32 ∷ i32 ∷ i32 ∷ f32 ∷ i32 ∷ [];
+  arrays =
+    array a 200 ∷ array b 200 ∷ array p 150 ∷ array parent 50 ∷ array inv 800
+    ∷ w_array ∷ out_array ∷ [];
+  wholes = parent;
+  plan = plan;
+}
+
+abbrev pub vector_pose : Job
+vector_pose = record pose { plan = vector_plan }
+
+-- "pose_frame"
+abbrev pub name : List ℕ
+name = 112 ∷ 111 ∷ 115 ∷ 101 ∷ 95 ∷ 102 ∷ 114 ∷ 97 ∷ 109 ∷ 101 ∷ []

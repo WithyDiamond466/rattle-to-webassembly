@@ -1,0 +1,503 @@
+//! Integers of 128 bits. Each is held as two halves of 64 bits, the low one first.
+
+use crate::ValType;
+use crate::function::{Builder, Outcome, Value, unsupported};
+use crate::graph::NodeId;
+use crate::numeric::{Int, Scalar};
+use mir::{BinaryOp, IntTy, Mode, Operand, Rvalue, Ty, UnaryOp, WideOp};
+
+const I32: ValType = ValType::I32;
+const I64: ValType = ValType::I64;
+const HALF: Int = Int { width: 64, signed: false };
+const HALF_TYPE: Ty = Ty::Int(IntTy::U64);
+
+type Halves = [NodeId; 2];
+
+/// Whether a type is an integer of 128 bits, and then whether that has a sign.
+pub(crate) fn long(ty: Ty) -> Option<bool> {
+    match ty {
+        Ty::Int(IntTy::U128) => Some(false),
+        Ty::Int(IntTy::I128) => Some(true),
+        _ => None,
+    }
+}
+
+fn held(it: Halves) -> Value {
+    Value::Parts(vec![it[0], it[1]])
+}
+
+impl<'q, 'l, 'a> Builder<'q, 'l, 'a> {
+    pub(crate) fn long_constant(&mut self, bits: u128) -> Halves {
+        [self.graph.i64(bits as u64 as i64), self.graph.i64((bits >> 64) as u64 as i64)]
+    }
+
+    pub(crate) fn halves(&mut self, operand: Operand) -> Outcome<Halves> {
+        if let Value::Parts(parts) = self.value(operand)?
+            && parts.len() == 2
+        {
+            return Ok([parts[0], parts[1]]);
+        }
+        Err(format!("{operand:?} isn't two halves"))
+    }
+
+    /// The value, if one of its operands or the value itself has 128 bits.
+    pub(crate) fn long_rvalue(&mut self, value: &Rvalue<'_>) -> Outcome<Option<Value>> {
+        Ok(Some(match value {
+            Rvalue::Unary(op, ty, a) if let Some(signed) = long(*ty) => {
+                let a = self.halves(*a)?;
+                held(self.long_unary(*op, signed, a)?)
+            }
+            Rvalue::Binary(op, ty, a, b) => {
+                let count = self.type_of(*b)?;
+                match (long(*ty), long(count)) {
+                    (Some(signed), _) => {
+                        let (a, b) = (self.halves(*a)?, self.long_or_count(*b)?);
+                        self.long_binary(*op, signed, a, b)?
+                    }
+                    // Only a shift takes a count of another type.
+                    (None, Some(_)) => {
+                        let ty = self.scalar_type(*ty)?;
+                        let (a, count) = (self.part(*a)?, self.halves(*b)?);
+                        Value::Parts(vec![self.binary(*op, ty, a, count[0], HALF_TYPE)?])
+                    }
+                    (None, None) => return Ok(None),
+                }
+            }
+            Rvalue::Cast(from, to, a)
+            | Rvalue::TruncatingCast(from, to, a)
+            | Rvalue::RoundingCast(_, from, to, a)
+            | Rvalue::BitCast(from, to, a)
+                if long(*from).is_some() || long(*to).is_some() =>
+            {
+                self.long_cast(*from, *to, *a)?
+            }
+            Rvalue::SaturatingCast(from, to, a) if long(*from).is_some() || long(*to).is_some() => {
+                self.long_saturate(*from, *to, *a)?
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// A second operand. The count of a shift may have fewer bits.
+    fn long_or_count(&mut self, operand: Operand) -> Outcome<Halves> {
+        let ty = self.type_of(operand)?;
+        if long(ty).is_some() {
+            return self.halves(operand);
+        }
+        let Scalar::Int(own) = self.scalar_type(ty)? else {
+            return unsupported(String::from("a shift by this type"));
+        };
+        let part = self.part(operand)?;
+        Ok(self.widened(own, part))
+    }
+
+    fn widened(&mut self, own: Int, part: NodeId) -> Halves {
+        let low = self.convert(own, HALF, part);
+        let high = if own.signed { self.sign_of(low) } else { self.graph.i64(0) };
+        [low, high]
+    }
+
+    /// 64 copies of the top bit.
+    fn sign_of(&mut self, high: NodeId) -> NodeId {
+        let by = self.graph.i64(63);
+        self.graph.op2(0x87, I64, high, by)
+    }
+
+    fn is_zero(&self, a: NodeId) -> bool {
+        self.graph.known(a) == Some(0)
+    }
+
+    /// The operation on each pair of halves, by itself.
+    fn each(&mut self, op: u32, a: Halves, b: Halves) -> Halves {
+        [self.graph.op2(op, I64, a[0], b[0]), self.graph.op2(op, I64, a[1], b[1])]
+    }
+
+    fn pick(&mut self, a: Halves, b: Halves, test: NodeId) -> Halves {
+        [self.graph.select(a[0], b[0], test), self.graph.select(a[1], b[1], test)]
+    }
+
+    fn long_add(&mut self, a: Halves, b: Halves) -> Halves {
+        let low = self.graph.op2(0x7C, I64, a[0], b[0]);
+        let carry = self.graph.op2(0x54, I32, low, a[0]);
+        let carry = self.graph.op1(0xAD, I64, carry);
+        let high = self.graph.op2(0x7C, I64, a[1], b[1]);
+        [low, self.graph.op2(0x7C, I64, high, carry)]
+    }
+
+    fn long_subtract(&mut self, a: Halves, b: Halves) -> Halves {
+        let low = self.graph.op2(0x7D, I64, a[0], b[0]);
+        let borrow = self.graph.op2(0x54, I32, a[0], b[0]);
+        let borrow = self.graph.op1(0xAD, I64, borrow);
+        let high = self.graph.op2(0x7D, I64, a[1], b[1]);
+        [low, self.graph.op2(0x7D, I64, high, borrow)]
+    }
+
+    fn long_multiply(&mut self, a: Halves, b: Halves) -> Halves {
+        let low = self.graph.op2(0x7E, I64, a[0], b[0]);
+        let mut high = self.helper("mul_high", vec![a[0], b[0]], I64);
+        // Most products are of numbers that were just made wider.
+        for (x, y) in [(a[0], b[1]), (b[0], a[1])] {
+            if !self.is_zero(y) {
+                let cross = self.graph.op2(0x7E, I64, x, y);
+                high = self.graph.op2(0x7C, I64, high, cross);
+            }
+        }
+        [low, high]
+    }
+
+    fn long_negate(&mut self, a: Halves) -> Halves {
+        let zero = self.long_constant(0);
+        self.long_subtract(zero, a)
+    }
+
+    fn long_unary(&mut self, op: UnaryOp, signed: bool, a: Halves) -> Outcome<Halves> {
+        let zero = self.graph.i64(0);
+        let sixty_four = self.graph.i64(64);
+        Ok(match op {
+            UnaryOp::Not => {
+                let ones = self.long_constant(u128::MAX);
+                self.each(0x85, a, ones)
+            }
+            UnaryOp::Neg => self.long_negate(a),
+            UnaryOp::Abs(Mode::Strict | Mode::Wrapping) if signed => {
+                let is_below = self.graph.op2(0x53, I32, a[1], zero);
+                let negated = self.long_negate(a);
+                self.pick(negated, a, is_below)
+            }
+            UnaryOp::LeadingZeros | UnaryOp::TrailingZeros => {
+                let (code, first, second) = match op {
+                    UnaryOp::LeadingZeros => (0x79, a[1], a[0]),
+                    _ => (0x7A, a[0], a[1]),
+                };
+                let near = self.graph.op1(code, I64, first);
+                let far = self.graph.op1(code, I64, second);
+                let far = self.graph.op2(0x7C, I64, far, sixty_four);
+                let is_empty = self.graph.op2(0x51, I32, first, zero);
+                [self.graph.select(far, near, is_empty), zero]
+            }
+            UnaryOp::CountOnes => {
+                let (low, high) = (self.graph.op1(0x7B, I64, a[0]), self.graph.op1(0x7B, I64, a[1]));
+                [self.graph.op2(0x7C, I64, low, high), zero]
+            }
+            UnaryOp::SwapBytes | UnaryOp::ReverseBits => {
+                let name = if op == UnaryOp::SwapBytes { "swap_bytes" } else { "reverse_bits" };
+                let low = self.helper(name, vec![a[1]], I64);
+                [low, self.helper(name, vec![a[0]], I64)]
+            }
+            _ => return unsupported(format!("{op:?} of 128 bits")),
+        })
+    }
+
+    pub(crate) fn long_test(&mut self, op: BinaryOp, signed: bool, a: Halves, b: Halves) -> Outcome<NodeId> {
+        if op == BinaryOp::Eq || op == BinaryOp::Ne {
+            let apart = self.each(0x85, a, b);
+            let any = self.graph.op2(0x84, I64, apart[0], apart[1]);
+            let zero = self.graph.i64(0);
+            return Ok(self.graph.op2(if op == BinaryOp::Eq { 0x51 } else { 0x52 }, I32, any, zero));
+        }
+        // The high halves decide, unless they are the same.
+        let (high, low) = match op {
+            BinaryOp::Lt => (0x54, 0x54),
+            BinaryOp::Le => (0x54, 0x58),
+            BinaryOp::Gt => (0x56, 0x56),
+            BinaryOp::Ge => (0x56, 0x5A),
+            _ => return unsupported(format!("{op:?} of 128 bits")),
+        };
+        let high = self.graph.op2(if signed { high - 1 } else { high }, I32, a[1], b[1]);
+        let low = self.graph.op2(low, I32, a[0], b[0]);
+        let same = self.graph.op2(0x51, I32, a[1], b[1]);
+        Ok(self.graph.select(low, high, same))
+    }
+
+    fn long_binary(&mut self, op: BinaryOp, signed: bool, a: Halves, b: Halves) -> Outcome<Value> {
+        Ok(held(match op {
+            BinaryOp::Add(Mode::Strict | Mode::Wrapping) => self.long_add(a, b),
+            BinaryOp::Sub(Mode::Strict | Mode::Wrapping) => self.long_subtract(a, b),
+            BinaryOp::Mul(Mode::Strict | Mode::Wrapping) => self.long_multiply(a, b),
+            BinaryOp::Add(Mode::Saturating) | BinaryOp::Sub(Mode::Saturating) => {
+                self.long_clamped(op, signed, a, b)?
+            }
+            BinaryOp::Div(Mode::Strict | Mode::Wrapping) | BinaryOp::Rem(Mode::Strict | Mode::Wrapping) => {
+                let name = if signed { "long_divide_signed" } else { "long_divide" };
+                let all = self.helpers(name, vec![a[0], a[1], b[0], b[1]], &[I64; 4]);
+                if let BinaryOp::Div(_) = op { [all[0], all[1]] } else { [all[2], all[3]] }
+            }
+            BinaryOp::BitAnd => self.each(0x83, a, b),
+            BinaryOp::BitOr => self.each(0x84, a, b),
+            BinaryOp::BitXor => self.each(0x85, a, b),
+            BinaryOp::Shl(Mode::Strict | Mode::Wrapping) => self.long_shift_left(a, b[0]),
+            BinaryOp::Shr(Mode::Strict | Mode::Wrapping) => self.long_shift_right(signed, a, b[0]),
+            BinaryOp::RotateLeft => self.long_rotate(a, b[0]),
+            BinaryOp::RotateRight => {
+                let zero = self.graph.i64(0);
+                let count = self.graph.op2(0x7D, I64, zero, b[0]);
+                self.long_rotate(a, count)
+            }
+            BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                let is_max = if let BinaryOp::Max(_) = op { true } else { false };
+                let test = self.long_test(if is_max { BinaryOp::Gt } else { BinaryOp::Lt }, signed, a, b)?;
+                self.pick(a, b, test)
+            }
+            BinaryOp::ThreeWay => {
+                let above = self.long_test(BinaryOp::Gt, signed, a, b)?;
+                let below = self.long_test(BinaryOp::Lt, signed, a, b)?;
+                return Ok(Value::Parts(vec![self.graph.op2(0x6B, I32, above, below)]));
+            }
+            _ => return Ok(Value::Parts(vec![self.long_test(op, signed, a, b)?])),
+        }))
+    }
+
+    /// The bits of `half` that a shift by `count` moves into the half above. Wasm takes a count modulo 64,
+    /// so this is right for 0 too.
+    fn carried_up(&mut self, half: NodeId, count: NodeId) -> NodeId {
+        let (one, most) = (self.graph.i64(1), self.graph.i64(63));
+        let most_less = self.graph.op2(0x85, I64, count, most);
+        let half = self.graph.op2(0x88, I64, half, one);
+        self.graph.op2(0x88, I64, half, most_less)
+    }
+
+    fn carried_down(&mut self, half: NodeId, count: NodeId) -> NodeId {
+        let (one, most) = (self.graph.i64(1), self.graph.i64(63));
+        let most_less = self.graph.op2(0x85, I64, count, most);
+        let half = self.graph.op2(0x86, I64, half, one);
+        self.graph.op2(0x86, I64, half, most_less)
+    }
+
+    /// Whether a count moves a whole half.
+    fn is_far(&mut self, count: NodeId) -> NodeId {
+        let sixty_four = self.graph.i64(64);
+        let far = self.graph.op2(0x83, I64, count, sixty_four);
+        let zero = self.graph.i64(0);
+        self.graph.op2(0x52, I32, far, zero)
+    }
+
+    fn long_shift_left(&mut self, a: Halves, count: NodeId) -> Halves {
+        let low = self.graph.op2(0x86, I64, a[0], count);
+        let mut high = low;
+        if self.graph.known(count).is_none_or(|count| count & 64 == 0) {
+            high = self.graph.op2(0x86, I64, a[1], count);
+            let carried = self.carried_up(a[0], count);
+            high = self.graph.op2(0x84, I64, high, carried);
+        }
+        let (zero, is_far) = (self.graph.i64(0), self.is_far(count));
+        [self.graph.select(zero, low, is_far), self.graph.select(low, high, is_far)]
+    }
+
+    fn long_shift_right(&mut self, signed: bool, a: Halves, count: NodeId) -> Halves {
+        let high = self.graph.op2(if signed { 0x87 } else { 0x88 }, I64, a[1], count);
+        let mut low = high;
+        if self.graph.known(count).is_none_or(|count| count & 64 == 0) {
+            low = self.graph.op2(0x88, I64, a[0], count);
+            let carried = self.carried_down(a[1], count);
+            low = self.graph.op2(0x84, I64, low, carried);
+        }
+        let (rest, is_far) = (if signed { self.sign_of(a[1]) } else { self.graph.i64(0) }, self.is_far(count));
+        [self.graph.select(high, low, is_far), self.graph.select(rest, high, is_far)]
+    }
+
+    fn long_rotate(&mut self, a: Halves, count: NodeId) -> Halves {
+        let is_far = self.is_far(count);
+        let near = self.pick([a[1], a[0]], a, is_far);
+        let low = self.graph.op2(0x86, I64, near[0], count);
+        let high = self.graph.op2(0x86, I64, near[1], count);
+        let (from_high, from_low) = (self.carried_up(near[1], count), self.carried_up(near[0], count));
+        [self.graph.op2(0x84, I64, low, from_high), self.graph.op2(0x84, I64, high, from_low)]
+    }
+
+    /// The result modulo 2^128, and whether the exact one is another.
+    fn long_overflowing(&mut self, op: WideOp, signed: bool, a: Halves, b: Halves) -> Outcome<(Halves, NodeId)> {
+        let zero = self.graph.i64(0);
+        let result = match op {
+            WideOp::OverflowingAdd => self.long_add(a, b),
+            WideOp::OverflowingSub => self.long_subtract(a, b),
+            // The library has its own code for products.
+            _ => return unsupported(format!("{op:?} of 128 bits")),
+        };
+        let overflows = match (op, signed) {
+            (WideOp::OverflowingAdd, false) => self.long_test(BinaryOp::Lt, false, result, a)?,
+            (_, false) => self.long_test(BinaryOp::Lt, false, a, b)?,
+            (_, true) => {
+                // The signs of the exact number's parts say which sign it must have.
+                let other = if let WideOp::OverflowingAdd = op { result[1] } else { a[1] };
+                let x = self.graph.op2(0x85, I64, a[1], result[1]);
+                let y = self.graph.op2(0x85, I64, b[1], other);
+                let both = self.graph.op2(0x83, I64, x, y);
+                self.graph.op2(0x53, I32, both, zero)
+            }
+        };
+        Ok((result, overflows))
+    }
+
+    fn long_clamped(&mut self, op: BinaryOp, signed: bool, a: Halves, b: Halves) -> Outcome<Halves> {
+        let wide = match op {
+            BinaryOp::Add(_) => WideOp::OverflowingAdd,
+            BinaryOp::Sub(_) => WideOp::OverflowingSub,
+            _ => return unsupported(format!("{op:?} of 128 bits")),
+        };
+        let (result, overflows) = self.long_overflowing(wide, signed, a, b)?;
+        let end = if signed {
+            // The exact number has the sign of `a`.
+            let all = self.sign_of(a[1]);
+            let most = self.long_constant(i128::MAX as u128);
+            self.each(0x85, [all, all], most)
+        } else if let WideOp::OverflowingSub = wide {
+            self.long_constant(0)
+        } else {
+            self.long_constant(u128::MAX)
+        };
+        Ok(self.pick(end, result, overflows))
+    }
+
+    /// Two numbers that are results of one operation. A sum may take a carry too, and a product two numbers to add.
+    pub(crate) fn wide_intrinsic(&mut self, op: WideOp, operands: &[Operand]) -> Outcome<Value> {
+        let ty = self.type_of(operands[0])?;
+        if let Some(signed) = long(ty) {
+            if operands.len() != 2 {
+                return unsupported(format!("{op:?} of 128 bits with more operands"));
+            }
+            let (a, b) = (self.halves(operands[0])?, self.halves(operands[1])?);
+            let (result, overflows) = self.long_overflowing(op, signed, a, b)?;
+            return Ok(Value::Parts(vec![result[0], result[1], overflows]));
+        }
+        let Scalar::Int(ty) = self.scalar_type(ty)? else {
+            return unsupported(format!("{op:?} of this type"));
+        };
+        let (a, b) = (self.part(operands[0])?, self.part(operands[1])?);
+        let mut more = Vec::new();
+        for operand in &operands[2..] {
+            more.push(self.part(*operand)?);
+        }
+        match op {
+            WideOp::WideningMul => self.widening(ty, a, b, &more),
+            _ if more.is_empty() => self.wide(op, ty, a, b),
+            WideOp::OverflowingAdd | WideOp::OverflowingSub if ty.is_wide() && !ty.signed => {
+                let code = if let WideOp::OverflowingAdd = op { 0x7C } else { 0x7D };
+                let carry = self.graph.op1(0xAD, I64, more[0]);
+                let first = self.graph.op2(code, I64, a, b);
+                let result = self.graph.op2(code, I64, first, carry);
+                // At most one of the two steps goes round.
+                let (once, twice) = if code == 0x7C {
+                    (self.graph.op2(0x54, I32, first, a), self.graph.op2(0x54, I32, result, first))
+                } else {
+                    (self.graph.op2(0x54, I32, a, b), self.graph.op2(0x54, I32, first, carry))
+                };
+                Ok(Value::Parts(vec![result, self.graph.op2(0x72, I32, once, twice)]))
+            }
+            _ => unsupported(format!("{op:?} with a carry for this type")),
+        }
+    }
+
+    /// The low half of a product, which has no sign, and the high one.
+    fn widening(&mut self, ty: Int, a: NodeId, b: NodeId, more: &[NodeId]) -> Outcome<Value> {
+        let wide = Int { width: 64, signed: ty.signed };
+        if !ty.is_wide() {
+            let (x, y) = (self.convert(ty, wide, a), self.convert(ty, wide, b));
+            let mut exact = self.graph.op2(0x7E, I64, x, y);
+            for it in more {
+                let it = self.convert(ty, wide, *it);
+                exact = self.graph.op2(0x7C, I64, exact, it);
+            }
+            let by = self.graph.i64(ty.width as i64);
+            let high = self.graph.op2(if ty.signed { 0x87 } else { 0x88 }, I64, exact, by);
+            let low = self.convert(HALF, Int { width: ty.width, signed: false }, exact);
+            return Ok(Value::Parts(vec![low, self.convert(HALF, ty, high)]));
+        }
+        let mut result = [self.graph.op2(0x7E, I64, a, b), self.helper("mul_high", vec![a, b], I64)];
+        if ty.signed {
+            // Each negative factor counted for 2^64 too much.
+            for (x, y) in [(a, b), (b, a)] {
+                let sign = self.sign_of(x);
+                let extra = self.graph.op2(0x83, I64, sign, y);
+                result[1] = self.graph.op2(0x7D, I64, result[1], extra);
+            }
+        }
+        for it in more {
+            let term = self.widened(wide, *it);
+            result = self.long_add(result, term);
+        }
+        Ok(held(result))
+    }
+
+    fn long_cast(&mut self, from: Ty, to: Ty, a: Operand) -> Outcome<Value> {
+        let Some(signed) = long(from) else {
+            // To 128 bits.
+            let part = self.part(a)?;
+            return Ok(held(match self.scalar_type(from)? {
+                Scalar::Int(from) => self.widened(from, part),
+                Scalar::Unit => return unsupported(String::from("a cast from () to 128 bits")),
+                from => self.long_from_float(from, long(to) == Some(true), part),
+            }));
+        };
+        let a = self.halves(a)?;
+        if long(to).is_some() {
+            return Ok(held(a));
+        }
+        Ok(Value::Parts(vec![match self.scalar_type(to)? {
+            Scalar::Int(to) => self.convert(HALF, to, a[0]),
+            Scalar::Unit => return unsupported(String::from("a cast from 128 bits to ()")),
+            to => {
+                let sign = self.graph.i32(signed as i32);
+                let (name, ty) = if to == Scalar::F32 { ("long_to_f32", ValType::F32) } else { ("long_to_f64", ValType::F64) };
+                self.helper(name, vec![a[0], a[1], sign], ty)
+            }
+        }]))
+    }
+
+    /// The nearest number of 128 bits below, or above for one below zero.
+    fn long_from_float(&mut self, from: Scalar, signed: bool, part: NodeId) -> Halves {
+        // No `f32` changes as an `f64`.
+        let part = if from == Scalar::F32 { self.graph.op1(0xBB, ValType::F64, part) } else { part };
+        let sign = self.graph.i32(signed as i32);
+        let all = self.helpers("long_from_f64", vec![part, sign], &[I64, I64]);
+        [all[0], all[1]]
+    }
+
+    fn long_saturate(&mut self, from: Ty, to: Ty, a: Operand) -> Outcome<Value> {
+        let (mut value, from_signed) = match (long(from), self.scalar_type_or_long(from)?) {
+            (Some(signed), _) => (self.halves(a)?, signed),
+            (None, Some(Scalar::Int(own))) => {
+                let part = self.part(a)?;
+                (self.widened(own, part), own.signed)
+            }
+            (None, _) => return self.long_cast(from, to, a),
+        };
+        let (width, signed) = match (long(to), self.scalar_type_or_long(to)?) {
+            (Some(signed), _) => (128, signed),
+            (None, Some(Scalar::Int(own))) => (own.width, own.signed),
+            (None, _) => return unsupported(format!("a saturating cast from {from:?} to {to:?}")),
+        };
+        if from_signed && (width < 128 || !signed) {
+            let least = if signed { u128::MAX << (width - 1) } else { 0 };
+            let least = self.long_constant(least);
+            let test = self.long_test(BinaryOp::Lt, true, value, least)?;
+            value = self.pick(least, value, test);
+        }
+        if width < 128 || signed && !from_signed {
+            let most = self.long_constant(u128::MAX >> (128 - width + signed as u32));
+            let test = self.long_test(BinaryOp::Gt, from_signed, value, most)?;
+            value = self.pick(most, value, test);
+        }
+        if width == 128 {
+            return Ok(held(value));
+        }
+        Ok(Value::Parts(vec![self.convert(HALF, Int { width, signed }, value[0])]))
+    }
+
+    fn scalar_type_or_long(&self, ty: Ty) -> Outcome<Option<Scalar>> {
+        if long(ty).is_some() { Ok(None) } else { Ok(Some(self.scalar_type(ty)?)) }
+    }
+
+    /// Whether an operand is the integer with these bits.
+    pub(crate) fn is_key(&mut self, operand: Operand, key: u128) -> Outcome<NodeId> {
+        let ty = self.type_of(operand)?;
+        if let Some(signed) = long(ty) {
+            let (a, key) = (self.halves(operand)?, self.long_constant(key));
+            return self.long_test(BinaryOp::Eq, signed, a, key);
+        }
+        let Scalar::Int(ty) = self.scalar_type(ty)? else {
+            return unsupported(String::from("a switch on this type"));
+        };
+        let (a, key) = (self.part(operand)?, self.int(ty, key as u64));
+        self.int_test(BinaryOp::Eq, ty, a, key)
+    }
+}

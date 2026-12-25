@@ -1,0 +1,387 @@
+//! Calls through a pointer: function pointers, `dyn`, and functions of JavaScript.
+//!
+//! A function pointer is a position in the module's table of functions, which has nothing at 0.
+//!
+//! A `dyn`'s table is in memory. The pointer to it leads to an array of addresses, one for each part
+//! of the witness: another table, or a type's size and alignment. The methods' positions in the table
+//! of functions are below it, the first one next to it. All of these are numbers of 32 bits. Equal
+//! witnesses have the same table.
+
+use crate::function::{Builder, Outcome, unsupported};
+use crate::graph::{Address, Callee, NodeId};
+use crate::types::{has_choice, leaves};
+use crate::{Entry, Import, Queue, ValType};
+use base::ItemId;
+use layout::{Concrete, Kind, ShapeId, View};
+use mir::{Declaration, FunctionRef, GenericArg, List, Operand, PackedFunction, Statement, Ty};
+
+/// How one of a C function's parameters, or its result, goes to and from JavaScript.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Crossing {
+    Same,
+    /// An address or a size, which JavaScript has as a number and not as a `BigInt`. Only an `isize` has a sign.
+    Word(bool),
+    /// An integer of fewer than 32 bits, by its width and sign. JavaScript may give any number.
+    Narrow(u32, bool),
+    /// A `bool`.
+    Test,
+    /// A part of a type with several variants, which JavaScript could not tell apart.
+    Never,
+}
+
+impl Crossing {
+    pub(crate) fn outside(self, ty: ValType) -> ValType {
+        if let Crossing::Word(_) = self { ValType::I32 } else { ty }
+    }
+
+    /// The instructions that make our value from JavaScript's.
+    pub(crate) fn inward(self) -> Vec<u8> {
+        match self {
+            Crossing::Same | Crossing::Never => Vec::new(),
+            Crossing::Word(false) => vec![0xAD],
+            Crossing::Word(true) => vec![0xAC],
+            Crossing::Narrow(8, true) => vec![0xC0],
+            Crossing::Narrow(_, true) => vec![0xC1],
+            Crossing::Narrow(8, false) => vec![0x41, 0xFF, 0x01, 0x71],
+            Crossing::Narrow(_, false) => vec![0x41, 0xFF, 0xFF, 0x03, 0x71],
+            Crossing::Test => vec![0x45, 0x45],
+        }
+    }
+}
+
+impl<'a> Queue<'a> {
+    /// The function's position in the table of functions. `for_c` asks for the form that JavaScript can call.
+    pub(crate) fn entry(&mut self, id: ItemId, for_c: bool) -> u32 {
+        let key = (id.to_bits(), for_c);
+        if let Some(at) = self.entry_positions.get(&key) {
+            return *at;
+        }
+        let position = self.index_of(id) - self.first;
+        self.entries.push(if for_c { Entry::ForC(position) } else { Entry::Own(position) });
+        let at = self.entries.len() as u32;
+        self.entry_positions.insert(key, at);
+        at
+    }
+
+    /// Records which finished copy stands for which instance of a generic function.
+    pub(crate) fn expose(&mut self, copy: ItemId, function: &PackedFunction) -> Outcome<()> {
+        let function = function.get();
+        for statement in function.body.clone() {
+            let Statement::Call(_, FunctionRef::Function(id, arguments), _) = &statement else { continue };
+            let Ok(environment) = self.types.instantiate(&function.generics, &[]) else {
+                return Err(String::from("an instance has unknown types"));
+            };
+            let mut own = Vec::new();
+            for argument in arguments.clone() {
+                if let GenericArg::Known(index) = argument
+                    && let Ok(it) = environment.lookup(index)
+                {
+                    own.push(it);
+                } else {
+                    return Err(String::from("an instance has an unknown argument"));
+                }
+            }
+            self.copies.insert((id.to_bits(), own), copy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn instance(&self, id: ItemId, arguments: Vec<Concrete>) -> Option<ItemId> {
+        if arguments.is_empty() {
+            return Some(id);
+        }
+        self.copies.get(&(id.to_bits(), arguments)).copied()
+    }
+
+    /// The address of a type's or a witness's table, which is filled later.
+    pub(crate) fn table_of(&mut self, it: Concrete) -> Outcome<u32> {
+        if let Some(address) = self.tables.get(&it) {
+            return Ok(*address);
+        }
+        let (methods, words) = match self.implementation(it)? {
+            Some((_, methods, parts)) => (methods, parts),
+            None => (0, 2),
+        };
+        // A table has at least one word, so that no two have the same address.
+        let start = self.statics.reserve((methods + words.max(1)) * 4, 4);
+        let address = start + methods * 4;
+        self.tables.insert(it, address);
+        self.table_order.push((it, address));
+        Ok(address)
+    }
+
+    /// A witness's trait, and how many methods and parts it has. A type has none.
+    fn implementation(&self, it: Concrete) -> Outcome<Option<(ItemId, u32, u32)>> {
+        let Some(view) = self.types.try_view(it) else {
+            return Err(String::from("a table is of nothing"));
+        };
+        let View::Witness(id) = view else {
+            return Ok(None);
+        };
+        match self.types.declaration(id) {
+            Some(Declaration::Impl(found)) => {
+                Ok(Some((found.trait_id, found.methods.len() as u32, found.parts.len() as u32)))
+            }
+            _ => Err(String::from("an impl is missing")),
+        }
+    }
+
+    /// Fills the next table, if there is one.
+    pub(crate) fn fill_table(&mut self) -> Outcome<bool> {
+        let Some((it, address)) = self.table_order.get(self.tables_done).copied() else {
+            return Ok(false);
+        };
+        self.tables_done += 1;
+        let Some((trait_id, methods, parts)) = self.implementation(it)? else {
+            let Ok(layout) = self.types.layout(it) else {
+                return Err(String::from("a type behind a `dyn` has no layout"));
+            };
+            self.statics.poke(address, layout.size() as u32);
+            self.statics.poke(address + 4, layout.align() as u32);
+            return Ok(true);
+        };
+        for index in 0..methods {
+            // One that has generic parameters of its own, or that is out of reach, stays null. A call of that traps.
+            if let Ok((id, arguments)) = self.types.method(it, trait_id, index)
+                && let Some(copy) = self.instance(id, arguments)
+                && self.is_finished(copy)
+            {
+                let entry = self.entry(copy, false);
+                self.statics.poke(address - (index + 1) * 4, entry);
+            }
+        }
+        for index in 0..parts {
+            let Ok(part) = self.types.part(it, index) else {
+                return Err(String::from("a witness has an unknown part"));
+            };
+            let part = self.table_of(part)?;
+            self.statics.poke(address + index * 4, part);
+        }
+        Ok(true)
+    }
+
+    fn is_finished(&self, id: ItemId) -> bool {
+        match self.by_id.get(&id.to_bits()) {
+            Some(position) => self.functions[*position].1.1.get().generics.parameter_count == 0,
+            None => false,
+        }
+    }
+
+    pub(crate) fn signature(&mut self, parameters: &[ValType], results: &[ValType]) -> u32 {
+        let own = (parameters.to_vec(), results.to_vec());
+        if let Some(index) = self.signatures.iter().position(|it| *it == own) {
+            return index as u32;
+        }
+        self.signatures.push(own);
+        self.signatures.len() as u32 - 1
+    }
+
+    /// The import with this name, by its index in the module. It has one type.
+    pub(crate) fn import(&mut self, name: &str, signature: u32) -> Outcome<u32> {
+        for (index, it) in self.imports.iter().enumerate() {
+            if it.name.as_str() == name {
+                if it.signature != signature {
+                    return Err(format!("`{name}` is imported with two types"));
+                }
+                return Ok(index as u32);
+            }
+        }
+        self.imports.push(Import { name: String::from(name), signature });
+        Ok(self.imports.len() as u32 - 1)
+    }
+}
+
+impl<'q, 'l, 'a> Builder<'q, 'l, 'a> {
+    /// What a call calls, with the pointer that this takes, if any.
+    pub(crate) fn callee(&mut self, function: &FunctionRef<'_>) -> Outcome<(Option<ItemId>, Option<NodeId>)> {
+        match function {
+            FunctionRef::Function(id, arguments) => {
+                let own = self.known_all(arguments)?;
+                match self.queue.instance(*id, own) {
+                    Some(id) => Ok((Some(id), None)),
+                    None => unsupported(String::from("a call with generic arguments")),
+                }
+            }
+            FunctionRef::Method(witness, trait_id, index, arguments) => {
+                if let GenericArg::Known(term) = witness {
+                    let witness = self.concrete(*term)?;
+                    let own = self.known_all(arguments)?;
+                    let Ok((id, mut all)) = self.queue.types.method(witness, *trait_id, *index) else {
+                        return Err(String::from("a method is missing"));
+                    };
+                    all.extend_from_slice(&own);
+                    return match self.queue.instance(id, all) {
+                        Some(id) => Ok((Some(id), None)),
+                        None => unsupported(String::from("a method with generic arguments")),
+                    };
+                }
+                if arguments.len() != 0 {
+                    return unsupported(String::from("a `dyn`'s method with generic arguments"));
+                }
+                let table = self.table(*witness)?;
+                let entry = self.table_word(table, 0u32.wrapping_sub((*index + 1) * 4));
+                Ok((None, Some(entry)))
+            }
+            FunctionRef::Indirect(pointer) | FunctionRef::IndirectC(pointer) => {
+                let pointer = self.part(*pointer)?;
+                Ok((None, Some(self.graph.op1(0xA7, ValType::I32, pointer))))
+            }
+        }
+    }
+
+    fn known_all(&mut self, arguments: &List<'_, GenericArg>) -> Outcome<Vec<Concrete>> {
+        let mut own = Vec::new();
+        for argument in arguments.clone() {
+            let GenericArg::Known(term) = argument else {
+                return unsupported(String::from("a generic argument from a table"));
+            };
+            own.push(self.concrete(term)?);
+        }
+        Ok(own)
+    }
+
+    pub(crate) fn concrete(&self, term: u32) -> Outcome<Concrete> {
+        match self.environment.lookup(term) {
+            Ok(it) => Ok(it),
+            Err(_) => Err(String::from("a generic term has no value")),
+        }
+    }
+
+    /// The address of the table of a type or a witness, in 32 bits.
+    pub(crate) fn table(&mut self, it: GenericArg) -> Outcome<NodeId> {
+        match it {
+            GenericArg::Known(term) => {
+                let it = self.concrete(term)?;
+                let address = self.queue.table_of(it)?;
+                Ok(self.graph.i32(address as i32))
+            }
+            GenericArg::FromTable(pointer) => {
+                let pointer = self.part(pointer)?;
+                Ok(self.graph.op1(0xA7, ValType::I32, pointer))
+            }
+            GenericArg::TablePart(pointer, index) => {
+                let pointer = self.part(pointer)?;
+                let table = self.graph.op1(0xA7, ValType::I32, pointer);
+                Ok(self.table_word(table, index * 4))
+            }
+        }
+    }
+
+    pub(crate) fn table_word(&mut self, table: NodeId, offset: u32) -> NodeId {
+        self.graph.load(0x28, 2, ValType::I32, Address { base: table, constant: 0 }, offset)
+    }
+
+    /// Calls a function of JavaScript, by its name or by a pointer.
+    pub(crate) fn foreign_call(
+        &mut self,
+        name: Option<&str>,
+        operands: &List<'_, Operand>,
+        result: Ty,
+    ) -> Outcome<Vec<NodeId>> {
+        let (mut parts, mut tys, mut pointer) = (Vec::new(), Vec::new(), None);
+        for operand in operands.clone() {
+            if name.is_none() && pointer.is_none() {
+                // The function pointer may be in a struct of its own.
+                pointer = Some(self.part(operand)?);
+                continue;
+            }
+            let crossings = self.crossings(self.type_of(operand)?)?;
+            if crossings.contains(&Crossing::Never) {
+                return unsupported(String::from("an enum that goes to JavaScript"));
+            }
+            let crate::function::Value::Parts(own) = self.value(operand)? else {
+                return unsupported(String::from("a large value that goes to JavaScript"));
+            };
+            for (index, part) in own.iter().enumerate() {
+                let outside = crossings[index].outside(self.graph.ty(*part));
+                let is_word = matches!(crossings[index], Crossing::Word(_));
+                parts.push(if is_word { self.graph.op1(0xA7, ValType::I32, *part) } else { *part });
+                tys.push(outside);
+            }
+        }
+        let crossings = self.crossings(result)?;
+        let Some(own) = self.leaves_of(result)? else {
+            return unsupported(String::from("a large value from JavaScript"));
+        };
+        if own.len() > 1 || crossings.contains(&Crossing::Never) {
+            return unsupported(String::from("several values from JavaScript, or an enum"));
+        }
+        let mut results = Vec::new();
+        for (index, leaf) in own.iter().enumerate() {
+            results.push(crossings[index].outside(leaf.part.val_type()));
+        }
+        let signature = self.queue.signature(&tys, &results);
+        let callee = match (name, pointer) {
+            (Some(name), _) => Callee::Direct(self.queue.import(name, signature)?),
+            (None, Some(pointer)) => {
+                Callee::Indirect(signature, self.graph.op1(0xA7, ValType::I32, pointer))
+            }
+            (None, None) => return Err(String::from("a call of a pointer has none")),
+        };
+        let mut out = self.call(callee, parts, &results);
+        for (index, crossing) in crossings.iter().enumerate() {
+            out[index] = self.inward(*crossing, out[index]);
+        }
+        Ok(out)
+    }
+
+    fn inward(&mut self, crossing: Crossing, value: NodeId) -> NodeId {
+        match crossing {
+            Crossing::Same | Crossing::Never => value,
+            Crossing::Word(false) => self.graph.op1(0xAD, ValType::I64, value),
+            Crossing::Word(true) => self.graph.op1(0xAC, ValType::I64, value),
+            Crossing::Narrow(8, true) => self.graph.op1(0xC0, ValType::I32, value),
+            Crossing::Narrow(_, true) => self.graph.op1(0xC1, ValType::I32, value),
+            Crossing::Narrow(width, false) => {
+                let mask = self.graph.i32((1 << width) - 1);
+                self.graph.op2(0x71, ValType::I32, value, mask)
+            }
+            Crossing::Test => {
+                let zero = self.graph.i32(0);
+                self.graph.op2(0x47, ValType::I32, value, zero)
+            }
+        }
+    }
+
+    /// How each part of a type's values crosses. A pointer and a length are both words.
+    pub(crate) fn crossings(&self, ty: Ty) -> Outcome<Vec<Crossing>> {
+        let shape = self.shape(ty)?;
+        let mut out = Vec::new();
+        let Some(leaves) = leaves(self.layouts, shape) else {
+            return Ok(out);
+        };
+        match ty {
+            Ty::Isize => return Ok(vec![Crossing::Word(true)]),
+            Ty::Usize | Ty::RawPointer | Ty::NonNull => return Ok(vec![Crossing::Word(false)]),
+            _ => {}
+        }
+        if has_choice(self.layouts, shape) {
+            return Ok(vec![Crossing::Never; leaves.len()]);
+        }
+        let starts_with_pointer = self.starts_with_pointer(shape);
+        for leaf in &leaves {
+            out.push(match leaf.part {
+                crate::types::Part::Int(it) if it.width == 1 => Crossing::Test,
+                crate::types::Part::Int(it) if it.width < 32 => Crossing::Narrow(it.width, it.signed),
+                crate::types::Part::Int(it) if it.width == 64 && starts_with_pointer && leaves.len() <= 2 => {
+                    Crossing::Word(false)
+                }
+                _ => Crossing::Same,
+            });
+        }
+        Ok(out)
+    }
+
+    fn starts_with_pointer(&self, mut shape: ShapeId) -> bool {
+        loop {
+            match self.layouts.kind(shape) {
+                Kind::Scalar(Ty::RawPointer | Ty::NonNull) => return true,
+                Kind::Instance => match self.layouts.field(shape, 0, 0) {
+                    Some(field) => shape = field,
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+}

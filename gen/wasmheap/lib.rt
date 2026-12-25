@@ -1,0 +1,165 @@
+//! The allocator of a WebAssembly program. NOT PROVED.
+//!
+//! Each block has one of 112 sizes, which leaves at most a quarter unused above 128 bytes, or a power of two if it
+//! needs more alignment than 16. A freed block goes on the list of its size, for the next one of that size. New blocks
+//! are cut from chunks of at least 256 KiB that the host maps as zeros. Nothing goes back to the host, since
+//! WebAssembly's memory only grows, and there is one thread.
+
+#![targets("x86_64-linux")]
+
+use core::alloc::{AllocError, Allocator};
+use core::cell::UnsafeCell;
+use core::operations::{addr, copy_nonoverlapping, load, map_pages, store, with_addr};
+
+const CHUNK: usize = 1 << 18;
+/// A block this large gets pages of its own, so that the rest of the last chunk stays in use.
+const LARGE: usize = 1 << 17;
+const MOST: usize = 1 << 31;
+const MOST_ALIGN: usize = 1 << 16;
+/// The lists of the aligned blocks come after those of the 112 sizes.
+const ALIGNED: usize = 112;
+const LISTS: usize = 144;
+
+#[derive(Clone, Copy)]
+pub struct WasmHeap;
+
+struct State {
+    /// The first free block of each size. Each block's first word leads to the next.
+    free: UnsafeCell<[*mut u8; LISTS]>,
+    /// What is left of the last chunk, and how much that is.
+    rest: UnsafeCell<*mut u8>,
+    room: UnsafeCell<usize>,
+}
+
+unsafe impl Sync for State {}
+
+static STATE: State = State {
+    free: UnsafeCell::new([0 as *mut u8; LISTS]),
+    rest: UnsafeCell::new(0 as *mut u8),
+    room: UnsafeCell::new(0),
+};
+
+/// A list's number, and the size and alignment of its blocks. The size is from 1 to `MOST`.
+fn class_of(size: usize, align: usize) -> (usize, usize, usize) {
+    if align > 16 {
+        let whole = (if size > align { size } else { align }).next_power_of_two();
+        let own = if whole < MOST_ALIGN { whole } else { MOST_ALIGN };
+        return (ALIGNED + whole.trailing_zeros() as usize, whole, own);
+    }
+    if size <= 128 {
+        let number = (size - 1) / 16;
+        return (number, (number + 1) * 16, 16);
+    }
+    let bits = 63 - (size - 1).leading_zeros() as usize;
+    let (base, step) = (1usize << bits, 1usize << (bits - 2));
+    let quarter = (size - 1 - base) / step;
+    (8 + (bits - 7) * 4 + quarter, base + (quarter + 1) * step, 16)
+}
+
+/// A block, and whether it may have old bytes. It is null if there is no memory.
+fn take(size: usize, align: usize) -> (*mut u8, bool) {
+    let null = 0 as *mut u8;
+    if size > MOST || align > MOST_ALIGN {
+        return (null, false);
+    }
+    let (list, whole, own) = class_of(size, align);
+    unsafe {
+        let head = (STATE.free.get() as *mut *mut u8).add(list);
+        let first = load(head);
+        if addr(first) != 0 {
+            store(head, load(first as *mut *mut u8));
+            return (first, true);
+        }
+        (cut(whole, own), false)
+    }
+}
+
+/// New bytes, which are zeros.
+fn cut(size: usize, align: usize) -> *mut u8 {
+    unsafe {
+        let (rest, room) = (load(STATE.rest.get()), load(STATE.room.get()));
+        let skip = addr(rest).wrapping_neg() & (align - 1);
+        if skip + size <= room {
+            store(STATE.rest.get(), rest.add(skip + size));
+            store(STATE.room.get(), room - skip - size);
+            return rest.add(skip);
+        }
+        let is_large = size >= LARGE;
+        let mapped = if is_large { size + align } else { CHUNK };
+        let start = map_pages(mapped);
+        if addr(start) == 0 {
+            return start;
+        }
+        let skip = addr(start).wrapping_neg() & (align - 1);
+        if !is_large {
+            store(STATE.rest.get(), start.add(skip + size));
+            store(STATE.room.get(), mapped - skip - size);
+        }
+        start.add(skip)
+    }
+}
+
+unsafe impl Allocator for WasmHeap {
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        if size == 0 {
+            return Ok(unsafe { with_addr(0 as *const u8, align) });
+        }
+        let (block, _) = take(size, align);
+        if unsafe { addr(block) } == 0 { Err(AllocError) } else { Ok(block) }
+    }
+
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        if size == 0 {
+            return;
+        }
+        let (list, _, _) = class_of(size, align);
+        unsafe {
+            let head = (STATE.free.get() as *mut *mut u8).add(list);
+            store(block as *mut *mut u8, load(head));
+            store(head, block);
+        }
+    }
+
+    fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        if size == 0 {
+            return Ok(unsafe { with_addr(0 as *const u8, align) });
+        }
+        let (block, is_used) = take(size, align);
+        if unsafe { addr(block) } == 0 {
+            return Err(AllocError);
+        }
+        if is_used {
+            unsafe { core::ptr::write_bytes(block, 0, size) };
+        }
+        Ok(block)
+    }
+
+    unsafe fn reallocate(
+        &self,
+        block: *mut u8,
+        size: usize,
+        new_size: usize,
+        align: usize,
+    ) -> Result<*mut u8, AllocError> {
+        if size != 0 && new_size != 0 && new_size <= MOST {
+            let ((old, _, _), (new, _, _)) = (class_of(size, align), class_of(new_size, align));
+            if old == new {
+                return Ok(block);
+            }
+        }
+        let moved = self.allocate(new_size, align)?;
+        unsafe {
+            if size != 0 && new_size != 0 {
+                copy_nonoverlapping(moved, block, if size < new_size { size } else { new_size });
+            }
+            self.deallocate(block, size, align);
+        }
+        Ok(moved)
+    }
+}
+
+static HEAP: WasmHeap = WasmHeap;
+
+std::global_allocator! {
+    static HEAP: WasmHeap = WasmHeap;
+}

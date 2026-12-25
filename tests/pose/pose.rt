@@ -1,0 +1,97 @@
+//! A function that poses skeletons with 50 bones, 14 bodies in a call: two poses mixed, composed, multiplied by the parent and by the inverse bind.
+
+const N: usize = 50;
+const E: usize = 14;
+
+fn matrix(from: &[f32], at: usize) -> [f32; 16] {
+    let mut m = [0.0f32; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        m[i] = from[at + i];
+        i += 1;
+    }
+    m
+}
+
+fn put(to: &mut [f32], at: usize, m: &[f32; 16]) {
+    let mut i = 0usize;
+    while i < 16 {
+        to[at + i] = m[i];
+        i += 1;
+    }
+}
+
+fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut o = [0.0f32; 16];
+    let mut c = 0usize;
+    while c < 4 {
+        let mut r = 0usize;
+        while r < 4 {
+            o[c * 4 + r] = a[r] * b[c * 4]
+                + a[4 + r] * b[c * 4 + 1]
+                + a[8 + r] * b[c * 4 + 2]
+                + a[12 + r] * b[c * 4 + 3];
+            r += 1;
+        }
+        c += 1;
+    }
+    o
+}
+
+pub fn frame(
+    a: &[f32],
+    b: &[f32],
+    p: &[f32],
+    parent: &[i32],
+    inv: &[f32],
+    w: &mut [f32],
+    out: &mut [f32],
+    t: f32,
+    solves: u32,
+) {
+    let mut e = 0usize;
+    while e < E {
+        let k = (t + e as f32 * 0.07) % 1.0;
+        let mut solve = 0u32;
+        while solve < solves {
+            let mut i = 0usize;
+            while i < N {
+                let d = a[i * 4] * b[i * 4]
+                    + a[i * 4 + 1] * b[i * 4 + 1]
+                    + a[i * 4 + 2] * b[i * 4 + 2]
+                    + a[i * 4 + 3] * b[i * 4 + 3];
+                let s = if d < 0.0 { -k } else { k };
+                let mut q = [0.0f32; 4];
+                let mut j = 0usize;
+                while j < 4 {
+                    q[j] = a[i * 4 + j] * (1.0 - k) + b[i * 4 + j] * s;
+                    j += 1;
+                }
+                let l = 1.0 / (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                let (x, y, z, ww) = (q[0] * l, q[1] * l, q[2] * l, q[3] * l);
+                let (x2, y2, z2) = (x + x, y + y, z + z);
+                let m: [f32; 16] = [
+                    1.0 - y * y2 - z * z2, x * y2 + ww * z2, x * z2 - ww * y2, 0.0,
+                    x * y2 - ww * z2, 1.0 - x * x2 - z * z2, y * z2 + ww * x2, 0.0,
+                    x * z2 + ww * y2, y * z2 - ww * x2, 1.0 - x * x2 - y * y2, 0.0,
+                    p[i * 3], p[i * 3 + 1], p[i * 3 + 2], 1.0,
+                ];
+                let world = if parent[i] < 0 {
+                    m
+                } else {
+                    mul(&matrix(w, (e * N + parent[i] as usize) * 16), &m)
+                };
+                put(w, (e * N + i) * 16, &world);
+                i += 1;
+            }
+            solve += 1;
+        }
+        let mut i = 0usize;
+        while i < N {
+            let at = (e * N + i) * 16;
+            put(out, at, &mul(&matrix(w, at), &matrix(inv, i * 16)));
+            i += 1;
+        }
+        e += 1;
+    }
+}

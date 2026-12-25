@@ -1,0 +1,398 @@
+-- Where the arrays lie, and what the checker takes from an address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.pose.specs.Check use
+    Fact, Known, Lengths, element, find_array, left, most, new_address, opened, orderly, place, quarter, short, small
+from Rattle.pose.specs.Lemmas.Memory use put-bytes, put-outside, word-put, word-put_apart, word-same
+from Rattle.pose.specs.Lemmas.Numbers use
+    by_test, count-quarter, eq_of, eqb_no, eqb_yes, ge_of, gt_of, le_of, leb_yes, lt_of, ne_of, some_same
+from Rattle.pose.specs.Lemmas.Related use Kept, Long, Near, total
+from Rattle.pose.specs.Lemmas.Shapes use and_left, and_right
+from Rattle.pose.specs.Lemmas.Terms use Facts, Words, most-sound
+from Rattle.pose.specs.Plan use Array, Arrays, Env, Job, Num, count, fetch, lit, term, update, value
+from Rattle.pose.specs.Same use Call, Proper, Within, argument, enough
+from Rattle.pose.specs.Wasm use Memory, put, word
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, Mem, Memᴰ, [], mem-cons_of_mem, mem-cons_self, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub find_array-sound : (l : List Array) (x : ℕ) (a : Array)
+    → find_array l x ≡ some a
+    → (i : ℕ) × (get_elem? l i ≡ some a) × (a.address ≡ x)
+unfolding find_array
+find_array-sound [] x a h = absurd (grind_qf h)
+find_array-sound (b ∷ l) x a h = go (eqb b.address x) refl h (find_array-sound l x a)
+  where
+    go : (c : Bool)
+        → eqb b.address x ≡ c
+        → cond c (some b) (find_array l x) ≡ some a
+        → (find_array l x ≡ some a → (i : ℕ) × (get_elem? l i ≡ some a) × (a.address ≡ x))
+        → (i : ℕ) × (get_elem? (b ∷ l) i ≡ some a) × (a.address ≡ x)
+    go true e h _ = (0, h, grind (h, e))
+    go false e h ih = let (i, there, is) = ih h in (suc i, there, is)
+
+orderly-parts : (arguments wholes : ℕ) (a : Array) (l : List Array)
+    → orderly arguments wholes (a ∷ l) ≡ true
+    → (a.address < arguments)
+      × (a.length < arguments)
+      × ((eqb a.address wholes && a.written) ≡ false)
+      × (new_address a.address l ≡ true)
+      × (orderly arguments wholes l ≡ true)
+unfolding orderly
+orderly-parts arguments wholes a l h = (grind h, grind h, grind h, grind h, grind h)
+
+pub orderly-each : (arguments wholes : ℕ) (l : List Array) (i : ℕ) (a : Array)
+    → orderly arguments wholes l ≡ true
+    → get_elem? l i ≡ some a
+    → (a.address < arguments) × (a.length < arguments) × ((eqb a.address wholes && a.written) ≡ false)
+unfolding orderly
+orderly-each arguments wholes [] i a o h = absurd (grind_qf h)
+orderly-each arguments wholes (b ∷ l) zero a o h =
+    let (address, long, fixed, _, _) = orderly-parts arguments wholes b l o in
+    rw (← some_same h) (address, long, fixed)
+orderly-each arguments wholes (b ∷ l) (suc i) a o h =
+    let (_, _, _, _, rest) = orderly-parts arguments wholes b l o in
+    orderly-each arguments wholes l i a rest h
+
+new_address-sound : (l : List Array) (x i : ℕ) (a : Array)
+    → new_address x l ≡ true
+    → get_elem? l i ≡ some a
+    → x ≡ a.address
+    → ⊥
+unfolding new_address
+new_address-sound [] x i a n h e = absurd (grind_qf h)
+new_address-sound (b ∷ l) x zero a n h e =
+    let same : x ≡ b.address = e ∙ ap Array.address (sym (some_same h)) in
+    absurd (grind (n, eqb_yes x b.address same))
+new_address-sound (b ∷ l) x (suc i) a n h e = new_address-sound l x i a (and_right (not (eqb x b.address)) _ n) h e
+
+pub orderly-unique : (arguments wholes : ℕ) (l : List Array) (i j : ℕ) (a b : Array)
+    → orderly arguments wholes l ≡ true
+    → get_elem? l i ≡ some a
+    → get_elem? l j ≡ some b
+    → a.address ≡ b.address
+    → i ≡ j
+unfolding orderly
+orderly-unique arguments wholes [] i j a b o h h' e = absurd (grind_qf h)
+orderly-unique arguments wholes (c ∷ l) i j a b o h h' e =
+    let (_, _, _, new, rest) = orderly-parts arguments wholes c l o in
+    go i j new h h' (λ i j h h'. orderly-unique arguments wholes l i j a b rest h h' e)
+  where
+    go : (i j : ℕ)
+        → new_address c.address l ≡ true
+        → get_elem? (c ∷ l) i ≡ some a
+        → get_elem? (c ∷ l) j ≡ some b
+        → ((i j : ℕ) → get_elem? l i ≡ some a → get_elem? l j ≡ some b → i ≡ j)
+        → i ≡ j
+    go zero zero new h h' ih = refl
+    go (suc i) (suc j) new h h' ih = ap suc (ih i j h h')
+    go zero (suc j) new h h' ih =
+        absurd (new_address-sound l c.address j b new h' (ap Array.address (some_same h) ∙ e))
+    go (suc i) zero new h h' ih =
+        absurd (new_address-sound l c.address i a new h (ap Array.address (some_same h') ∙ sym e))
+
+pub enough-each : (it : Call) (l : List Array) (i : ℕ) (a : Array)
+    → enough it l ≡ true
+    → get_elem? l i ≡ some a
+    → a.least ≤ argument it a.length
+enough-each it [] i a o h = absurd (grind_qf h)
+enough-each it (b ∷ l) zero a o h =
+    rw (← some_same h) (le_of _ _ (and_left _ _ o))
+enough-each it (b ∷ l) (suc i) a o h = enough-each it l i a (and_right (leb b.least (argument it b.length)) _ o) h
+
+pub member : (l : List Array) (i : ℕ) (a : Array) → get_elem? l i ≡ some a → Mem a l
+member [] i a h = absurd (grind_qf h)
+member (b ∷ l) zero a h = subst (λ x. Mem x (b ∷ l)) (some_same h) (mem-cons_self {a = b} {l = l})
+member (b ∷ l) (suc i) a h = mem-cons_of_mem b (member l i a h)
+
+pub place_of : (x : Array) (l : List Array) → Memᴰ x l → (i : ℕ) × (get_elem? l i ≡ some x)
+place_of x [] d = elim d [ ]
+place_of x (y ∷ l) (Memᴰ.head e) = (0, ap some (sym e))
+place_of x (y ∷ l) (Memᴰ.tail d) = let (i, h) = place_of x l d in (suc i, h)
+
+-- Where a member of the list stands. That is enough to show what is false.
+pub never_member : (x : Array) (l : List Array)
+    → ((i : ℕ) → get_elem? l i ≡ some x → ⊥)
+    → Mem x l
+    → ⊥
+never_member x l never mem =
+    ∥∥₁_elim mem (λ (a b : ⊥). absurd a) λ d. let (i, h) = place_of x l d in never i h
+
+-- What holds for the whole call.
+pub record Setup (job : Job) (it : Call) : Type 0 where
+  pub proper : Proper job it
+  pub ordered : orderly (length job.takes) job.wholes job.arrays ≡ true
+
+mod _ (job : Job) (it : Call) (setup : Setup job it) where
+  pub opened-total : (s : Known) → opened s ≡ true → Long job it s.lengths → total job it ≡ true
+  unfolding opened
+  opened-total (record { lengths = left []; .. }) h l = l.0
+  opened-total (record { lengths = left (_ ∷ _); .. }) h l = absurd (grind_qf h)
+  opened-total (record { lengths = short; .. }) h l = absurd (grind_qf h)
+
+  pub place-sound : (env : Env) (n : Num) (a : Array) (m : Num)
+      → Near job it env
+      → place job n ≡ some (a , m)
+      → (i : ℕ) × (get_elem? job.arrays i ≡ some a) × (count env n ≡ argument it a.address + count env m)
+  unfolding place
+  place-sound env (term c x n) a m near h = go (eqb c 1) refl (find_array job.arrays x) refl h
+    where
+      go : (b : Bool)
+          → eqb c 1 ≡ b
+          → (r : Option Array)
+          → find_array job.arrays x ≡ r
+          → cond b (elim r as (λ _. Option (Array × Num)) [ none ↦ none | some a' ↦ some (a' , n) ]) none ≡ some (a , m)
+          → (i : ℕ)
+            × (get_elem? job.arrays i ≡ some a)
+            × (c * env.vars x + count env n ≡ argument it a.address + count env m)
+      go false e r f h = absurd (grind_qf h)
+      go true e none f h = absurd (grind_qf h)
+      go true e (some a') f h =
+          let same : (a' , n) ≡ (a , m) = some_same h in
+          let (i, there, is) = find_array-sound job.arrays x a' f in
+          let (known, _, _) = orderly-each (length job.takes) job.wholes job.arrays i a' setup.ordered there in
+          let first : env.vars x ≡ argument it a'.address =
+            rw (sym is) (near.vars a'.address known) in
+          let sum : c * env.vars x + count env n ≡ argument it a'.address + count env n =
+            rw (eq_of c 1 e) (omega first) in
+          let addresses : argument it a'.address ≡ argument it a.address =
+            ap (λ (p : Array × Num). argument it p.0.address) same in
+          let rests : count env n ≡ count env m = ap (λ (p : Array × Num). count env p.1) same in
+          (i, there ∙ ap (λ (p : Array × Num). some p.0) same, omega (sum, addresses, rests))
+  place-sound env (lit _) a m near h = absurd (grind_qf h)
+  place-sound env (fetch _ _ _) a m near h = absurd (grind_qf h)
+
+  pub small-sound : (env : Env) (start : Arrays) (s : Known) (n : Num)
+      → Near job it env
+      → Facts env start s.facts
+      → Long job it s.lengths
+      → small job s n ≡ true
+      → count env n < 2 ^ 32
+  unfolding small
+  small-sound env start s n near facts long h =
+      go (ltb (most s.facts n) (2 ^ 32)) refl h
+    where
+      deeper : (r : Option (Array × Num))
+          → place job n ≡ r
+          → total job it ≡ true
+          → elim r as (λ _. Bool) [ none ↦ false | some (a , m) ↦ ltb (most s.facts m) (4 * a.least) ] ≡ true
+          → count env n < 2 ^ 32
+      deeper none p t h = absurd (grind_qf h)
+      deeper (some (a , m)) p t h =
+          let (i, there, is) = place-sound env n a m near p in
+          let long_enough = enough-each it job.arrays i a t there in
+          let fits = setup.proper.fits a (member job.arrays i a there) in
+          let below = most-sound env start near.words s.facts m facts in
+          let less = lt_of (most s.facts m) (4 * a.least) h in
+          omega (is, long_enough, fits, below, less, setup.proper.small)
+      go : (b : Bool)
+          → ltb (most s.facts n) (2 ^ 32) ≡ b
+          → (b
+              || opened s
+              && elim (place job n) as (λ _. Bool) [
+                none ↦ false
+              | some (a , m) ↦ ltb (most s.facts m) (4 * a.least)
+              ])
+            ≡ true
+          → count env n < 2 ^ 32
+      go true e h = omega (most-sound env start near.words s.facts n facts, lt_of (most s.facts n) (2 ^ 32) e)
+      go false e h =
+          deeper (place job n) refl (opened-total s (and_left (opened s) _ h) long) (and_right (opened s) _ h)
+
+  -- The element whose address the checker has found.
+  pub record Element (env : Env) (n : Num) (a : Array) (i : Num) : Type 0 where
+    pub is_open : total job it ≡ true
+    pub index : ℕ
+    pub there : get_elem? job.arrays index ≡ some a
+    pub address : count env n ≡ argument it a.address + 4 * count env i
+    pub inside : count env i < a.least
+    pub enough : a.least ≤ argument it a.length
+
+  pub element-sound : (env : Env) (start : Arrays) (s : Known) (n : Num) (a : Array) (i : Num)
+      → Near job it env
+      → Facts env start s.facts
+      → Long job it s.lengths
+      → element job s n ≡ some (a , i)
+      → Element env n a i
+  unfolding element
+  element-sound env start s n a i near facts long h =
+      first (place job n) refl h
+    where
+      second : (a' : Array) (m : Num)
+          → place job n ≡ some (a' , m)
+          → (r : Option Num)
+          → quarter m ≡ r
+          → (b : Bool)
+          → (elim r as (λ _. Bool) [ none ↦ false | some i' ↦ opened s && ltb (most s.facts i') a'.least ]) ≡ b
+          → elim r as (λ _. Option (Array × Num)) [ none ↦ none | some i' ↦ cond b (some (a' , i')) none ] ≡ some (a , i)
+          → Element env n a i
+      second a' m p none q b t h = absurd (grind_qf h)
+      second a' m p (some i') q false t h = absurd (grind_qf h)
+      second a' m p (some i') q true t h =
+          let same : (a' , i') ≡ (a , i) = some_same h in
+          let (k, there, is) = place-sound env n a' m near p in
+          let all = opened-total s (and_left (opened s) _ t) long in
+          let four = count-quarter env m i' q in
+          let below = most-sound env start near.words s.facts i' facts in
+          let less = lt_of (most s.facts i') a'.least (and_right (opened s) _ t) in
+          let this : Element env n a' i' = record {
+              is_open = all;
+              index = k;
+              there = there;
+              address = omega (is, four);
+              inside = omega (below, less);
+              enough = enough-each it job.arrays k a' all there;
+            } in
+          subst (λ (p : Array × Num). Element env n p.0 p.1) same this
+      first : (r : Option (Array × Num))
+          → place job n ≡ r
+          → (elim r as (λ _. Option (Array × Num)) [
+            | none ↦ none
+            | some (a , m) ↦ elim (quarter m) as (λ _. Option (Array × Num)) [
+                none ↦ none
+              | some i ↦ cond (opened s && ltb (most s.facts i) a.least) (some (a , i)) none
+              ]
+            ]) ≡ some (a , i)
+          → Element env n a i
+      first none p h = absurd (grind_qf h)
+      first (some (a' , m)) p h = split (quarter m) refl h
+        where
+          split : (r : Option Num)
+              → quarter m ≡ r
+              → (elim r as (λ _. Option (Array × Num)) [
+                  none ↦ none
+                | some i ↦ cond (opened s && ltb (most s.facts i) a'.least) (some (a' , i)) none
+                ]) ≡ some (a , i)
+              → Element env n a i
+          split none q h = absurd (grind_qf h)
+          split (some i') q h = second a' m p (some i') q (opened s && ltb (most s.facts i') a'.least) refl h
+
+  -- All of an element lies in the memory.
+  pub element-fits : (env : Env) (n : Num) (a : Array) (i : Num)
+      → Element env n a i
+      → leb (count env n + 4) it.size ≡ true
+  element-fits env n a i e =
+      let fits = setup.proper.fits a (member job.arrays e.index a e.there) in
+      leb_yes _ _ (omega (e.address, e.inside, e.enough, fits))
+
+  apart_from : (i j : ℕ) (x y : Array) (at : ℕ)
+      → get_elem? job.arrays i ≡ some x
+      → get_elem? job.arrays j ≡ some y
+      → x.written ≡ true
+      → (x.address ≡ y.address → ⊥)
+      → Within it x (argument it x.length) at
+      → Within it y (argument it y.length) at
+      → ⊥
+  apart_from i j x y at h h' w other =
+      setup.proper.apart i j x y h h' w (λ same. other (ap Array.address (some_same (sym h ∙ ap (get_elem? job.arrays) same ∙ h'))))
+        at
+
+  same_place : (i k : ℕ) (x a : Array)
+      → get_elem? job.arrays i ≡ some x
+      → get_elem? job.arrays k ≡ some a
+      → x.address ≡ a.address
+      → x ≡ a
+  same_place i k x a h there same =
+      let at = orderly-unique (length job.takes) job.wholes job.arrays i k x a setup.ordered h there same in
+      some_same (sym h ∙ ap (get_elem? job.arrays) at ∙ there)
+
+  -- The whole numbers are still there.
+  pub wholes-kept : (now : Arrays) (m : Memory) (k : ℕ) (a : Array) (j : ℕ)
+      → Kept job it now m
+      → total job it ≡ true
+      → get_elem? job.arrays k ≡ some a
+      → a.address ≡ job.wholes
+      → j < argument it a.length
+      → word m (argument it a.address + 4 * j) ≡ word it.memory (argument it a.address + 4 * j)
+  wholes-kept now m k a j kept all there whole inside =
+      word-same m it.memory (argument it a.address + 4 * j) λ i less.
+        kept.others (argument it a.address + 4 * j + i) λ x mem w within.
+          never_member x job.arrays (λ index h. apart x w i less within index h) mem
+    where
+      apart : (x : Array)
+          → x.written ≡ true
+          → (i : ℕ)
+          → i < 4
+          → Within it x x.least (argument it a.address + 4 * j + i)
+          → (index : ℕ)
+          → get_elem? job.arrays index ≡ some x
+          → ⊥
+      apart x w i less within index h = by_test (eqb x.address a.address)
+          (λ same.
+            let is : x ≡ a = same_place index k x a h there (eq_of _ _ same) in
+            let (_, _, fixed) = orderly-each (length job.takes) job.wholes job.arrays k a setup.ordered there in
+            let w' : a.written ≡ true = rw (← is) w in
+            absurd (grind (fixed, w', eqb_yes a.address job.wholes whole)))
+          λ other.
+            let long = enough-each it job.arrays index x all h in
+            apart_from index k x a (argument it a.address + 4 * j + i) h there w (ne_of _ _ other)
+              (within.0, omega (within.1, long)) (omega, omega (inside, less))
+
+  -- Two words without a common byte.
+  separate : (p q : ℕ)
+      → ((at : ℕ) → p ≤ at → at < p + 4 → q ≤ at → at < q + 4 → ⊥)
+      → (q + 4 ≤ p) ⊎ (p + 4 ≤ q)
+  separate p q never = by_test (leb p q)
+      (λ h.
+        let before = le_of p q h in
+        by_test (leb (p + 4) q) (λ h'. inr (le_of _ _ h'))
+          λ h'. absurd (never q before (gt_of _ _ h') omega omega))
+      λ h.
+        let after = gt_of p q h in
+        by_test (leb (q + 4) p) (λ h'. inl (le_of _ _ h'))
+          λ h'. absurd (never p omega omega (omega after) (gt_of _ _ h'))
+
+  pub store-kept : (now : Arrays) (m : Memory) (k : ℕ) (a : Array) (j v : ℕ)
+      → Kept job it now m
+      → get_elem? job.arrays k ≡ some a
+      → a.written ≡ true
+      → j < a.least
+      → a.least ≤ argument it a.length
+      → v < 2 ^ 32
+      → Kept job it (update a.address j (value v) now) (put m (argument it a.address + 4 * j) v)
+  store-kept now m k a j v kept there written inside enough small = record {
+    bytes = put-bytes m (argument it a.address + 4 * j) v kept.bytes;
+    holds = holds;
+    others = others;
+  }
+    where
+      far : (j' : ℕ) {p : ℕ}
+          → (j' ≡ j → ⊥)
+          → p ≡ argument it a.address
+          → (p + 4 * j' + 4 ≤ argument it a.address + 4 * j) ⊎ (argument it a.address + 4 * j + 4 ≤ p + 4 * j')
+      far j' other same = by_test (ltb j' j) (λ h. inl (omega (lt_of _ _ h, same)))
+          λ h. inr (omega (ge_of _ _ h, other, same))
+      out : (at : ℕ)
+          → (Within it a a.least at → ⊥)
+          → (at < argument it a.address + 4 * j) ⊎ (argument it a.address + 4 * j + 4 ≤ at)
+      out at never = by_test (ltb at (argument it a.address + 4 * j)) (λ h. inl (lt_of _ _ h))
+          λ h. by_test (leb (argument it a.address + 4 * j + 4) at) (λ h'. inr (le_of _ _ h'))
+            λ h'. absurd (never (omega (ge_of _ _ h), omega (gt_of _ _ h', inside)))
+      holds : (i : ℕ) (x : Array)
+          → get_elem? job.arrays i ≡ some x
+          → (j' : ℕ) → j' < argument it x.length
+          → value (word (put m (argument it a.address + 4 * j) v) (argument it x.address + 4 * j'))
+            ≡ update a.address j (value v) now x.address j'
+      holds i x h j' less = by_test (eqb x.address a.address)
+          (λ same.
+            let address : argument it x.address ≡ argument it a.address = ap (argument it) (eq_of _ _ same) in
+            by_test (eqb j' j)
+              (λ here.
+                let place : argument it x.address + 4 * j' ≡ argument it a.address + 4 * j =
+                  omega (address, eq_of _ _ here) in
+                rw (same, here, place) (ap value (word-put m (argument it a.address + 4 * j) v small)))
+              λ elsewhere.
+                rw (same, elsewhere)
+                  (ap value (word-put_apart m _ v _ (far j' (ne_of _ _ elsewhere) address)) ∙ kept.holds i x h j' less))
+          λ other.
+            let clear = separate (argument it a.address + 4 * j) (argument it x.address + 4 * j') λ at p p' q q'.
+              apart_from k i a x at there h written (λ e. ne_of _ _ other (sym e)) (omega, omega) (omega, omega) in
+            rw other (ap value (word-put_apart m _ v _ clear) ∙ kept.holds i x h j' less)
+      others : (at : ℕ)
+          → ((x : Array) → Mem x job.arrays → x.written ≡ true → Within it x x.least at → ⊥)
+          → put m (argument it a.address + 4 * j) v at ≡ it.memory at
+      others at never = put-outside m _ v at (out at (never a (member job.arrays k a there) written)) ∙ kept.others at never

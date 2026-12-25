@@ -1,0 +1,108 @@
+-- What the checker knows, and what is so in a run: how the two belong together.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.pose.specs.Check use
+    Exit, Fact, Known, Lengths, Shape, any, ended, flag, has, jumped, left, num, real, returned, short, vec
+from Rattle.pose.specs.Lemmas.Memory use Bytes
+from Rattle.pose.specs.Lemmas.Terms use Facts, Words, outcome
+from Rattle.pose.specs.Plan use
+    Array, Arrays, Env, Job, Plan, count, done, each, eval, means, value, write_all, writes
+from Rattle.pose.specs.Same use Call, Within, argument, enough
+from Rattle.pose.specs.Wasm use Function, Memory, Result, State, bit, falls, jumps, lane, returns, run, word
+use Rattle.pose.specs.Wasm as Wasm
+from RattleIeee.Float use Float
+from native.List use get_elem?, length
+from std.Bool use Bool, beq, false, true
+from std.List use List, Mem, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- A value's bits, and the float that they spell.
+abbrev pub Spells : ℕ → Float → Type 0
+Spells v x = (v < 2 ^ 32) × (value v ≡ x)
+
+-- A value has its shape. Floats are read from the arrays as they were when the kernel's writes began.
+abbrev pub Holds : Env → Arrays → Shape → ℕ → Type 0
+Holds env start any v = Unit {0}
+Holds env start (num n) v = v ≡ count env n
+Holds env start (real t) v = Spells v (eval env start t)
+Holds env start (flag b test) v = v ≡ bit (beq b (outcome env start test))
+Holds env start (vec a b c d) v =
+    Spells (lane 0 v) (eval env start a) × Spells (lane 1 v) (eval env start b)
+    × Spells (lane 2 v) (eval env start c) × Spells (lane 3 v) (eval env start d)
+
+abbrev pub All : Env → Arrays → List Shape → List ℕ → Type 0
+All env start [] [] = Unit {0}
+All env start (a ∷ l) (v ∷ l') = Holds env start a v × All env start l l'
+All env start _ _ = ⊥
+
+-- What the rest of a plan makes of the arrays. `writes` reads them as they were at its start.
+abbrev pub after : Env → Plan → (start now : Arrays) → Arrays
+after env done start now = now
+after env (each x n body rest) start now = means env (each x n body rest) now
+after env (writes ws rest) start now = means env rest (write_all env start ws now)
+
+abbrev pub result : Exit → State → Result
+result ended s = falls s
+result returned s = returns s
+result (jumped l) s = jumps l s
+
+mod _ (job : Job) (it : Call) where
+  abbrev pub total : Bool
+  total = enough it job.arrays
+
+  -- The arguments and the whole numbers are the call's.
+  pub record Near (env : Env) : Type 0 where
+    pub words : Words env
+    pub vars : (x : ℕ) → x < length job.takes → env.vars x ≡ argument it x
+    pub reals : (x : ℕ) → env.reals x ≡ value (argument it x)
+    pub wholes : (j : ℕ) → env.wholes j ≡ word it.memory (argument it job.wholes + 4 * j)
+
+  -- The memory holds these arrays, and nothing else has changed.
+  pub record Kept (now : Arrays) (m : Memory) : Type 0 where
+    pub bytes : Bytes m
+    pub holds : (i : ℕ) (x : Array)
+        → get_elem? job.arrays i ≡ some x
+        → (j : ℕ) → j < argument it x.length
+        → value (word m (argument it x.address + 4 * j)) ≡ now x.address j
+    pub others : (at : ℕ)
+        → ((x : Array) → Mem x job.arrays → x.written ≡ true → Within it x x.least at → ⊥)
+        → m at ≡ it.memory at
+
+  abbrev pub Long : Lengths → Type 0
+  Long short = total ≡ false
+  Long (left l) =
+      (total ≡ enough it l) × ((i : ℕ) (x : Array) → get_elem? l i ≡ some x → x.length < length job.takes)
+
+  -- `final` is what the arrays have to be at the end.
+  pub record World
+      (env : Env) (final start now : Arrays) (facts : List Fact) (lengths : Lengths) (plan : Plan)
+      (dirty : List ℕ)
+      (m : Memory) : Type 0 where
+    pub near : Near env
+    pub learned : Facts env start facts
+    pub long : Long lengths
+    pub aim : total ≡ true → after env plan start now ≡ final
+    pub still : total ≡ false → now ≡ final
+    pub untouched : (x : ℕ) → has dirty x ≡ false → start x ≡ now x
+    pub kept : Kept now m
+
+  pub record Related (env : Env) (final : Arrays) (s : Known) (st : State) : Type 0 where
+    pub start : Arrays
+    pub now : Arrays
+    pub stack : All env start s.stack st.stack
+    pub locals : All env start s.locals st.locals
+    pub globals : st.globals ≡ s.globals
+    pub world : World env final start now s.facts s.lengths s.plan s.dirty st.memory
+
+  -- From so many steps on, the code ends in this state, which `next` accepts.
+  pub record Ending
+      (fs : List Function) (env : Env) (final : Arrays) (code : Wasm.Code) (st : State)
+      (next : Exit → Known → Bool) : Type 0 where
+    pub exit : Exit
+    pub known : Known
+    pub state : State
+    pub steps : ℕ
+    pub ends : (k : ℕ) → steps ≤ k → run fs it.size k code st ≡ result exit state
+    pub related : Related env final known state
+    pub fine : next exit known ≡ true

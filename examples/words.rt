@@ -1,0 +1,27 @@
+//! Counts the words of a poem. A page made from a program with a `main` runs it, and shows what it prints.
+use std::collections::HashMap;
+
+const POEM: &str = "The rain it raineth on the just
+And also on the unjust fella
+But chiefly on the just because
+The unjust hath the just's umbrella";
+
+fn main() {
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    let mut letters = 0;
+    for word in POEM.split_whitespace() {
+        letters += word.chars().filter(|c| c.is_alphabetic()).count();
+        *counts.entry(word.to_lowercase()).or_insert(0) += 1;
+    }
+
+    let words: u32 = counts.values().sum();
+    println!("{words} words, {} of them different", counts.len());
+    println!("{:.2} letters in a word", letters as f64 / words as f64);
+    println!();
+
+    let mut sorted: Vec<(&String, &u32)> = counts.iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    for (word, count) in sorted.iter().take(5) {
+        println!("{word:>8} {}", "#".repeat(**count as usize));
+    }
+}

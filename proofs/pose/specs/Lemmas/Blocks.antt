@@ -1,0 +1,273 @@
+-- Blocks, loops and calls: code within code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.pose.specs.Check use
+    Exit, Known, Next, Shape, after_block, after_call, ended, get_function, jumped, lasting, returned, walk, zeros
+from Rattle.pose.specs.Lemmas.Moves use fork-sound, found
+from Rattle.pose.specs.Lemmas.Numbers use by_test, some_same
+from Rattle.pose.specs.Lemmas.Places use Setup
+from Rattle.pose.specs.Lemmas.Related use All, Ending, Related, result
+from Rattle.pose.specs.Lemmas.Shapes use
+    and_left, and_right, append-All, drop-All, lasting-All, length-All, nothing_kept, reverse-All, take-All, zeros-All
+from Rattle.pose.specs.Lemmas.Steps use Sound
+from Rattle.pose.specs.Plan use Arrays, Env, Job
+from Rattle.pose.specs.Same use Call
+from Rattle.pose.specs.Wasm use
+    Code, Function, Result, State, answer, back, block, call, enter, find, if_else, leave, run, stuck, with_stack
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+find_is : (l : List Function) (f : ℕ) (g : Function) (next : Function → Result)
+    → get_function l f ≡ some g
+    → find l f next ≡ next g
+unfolding get_function
+find_is [] f g next h = absurd (grind_qf h)
+find_is (_ ∷ l) zero g next h = ap next (some_same h)
+find_is (_ ∷ l) (suc f) g next h = find_is l f g next h
+
+mod _ (job : Job) (it : Call) (setup : Setup job it) (fs : List Function) where
+  -- Inside a block the stack is empty.
+  inside : {env : Env} {final : Arrays} (s : Known) (st : State)
+      → Related job it env final s st
+      → Related job it env final (record s { stack = [] }) (with_stack [] st)
+  inside s st r = record {
+    start = r.start;
+    now = r.now;
+    stack = tt;
+    locals = r.locals;
+    globals = r.globals;
+    world = r.world;
+  }
+
+  -- After it, what was outside has its old values.
+  pub outside : {env : Env} {final a : Arrays} (l : List Shape) (l' : List ℕ) (s : Known) (st : State)
+      → All env a l l'
+      → Related job it env final s st
+      → Related job it env final (record s { stack = map (lasting []) l }) (with_stack l' st)
+  outside {env} {a = a} l l' s st all r = record {
+    start = r.start;
+    now = r.now;
+    stack = lasting-All env a r.start [] l l' (nothing_kept a r.start) all;
+    locals = r.locals;
+    globals = r.globals;
+    world = r.world;
+  }
+
+  -- After n steps the code goes on as other code does.
+  pub follows : {env : Env} {final : Arrays} {code rest : Code} {st st' : State} {next : Next} (n : ℕ)
+      → ((k : ℕ) → n ≤ k → run fs it.size (suc k) code st ≡ run fs it.size k rest st')
+      → Ending job it fs env final rest st' next
+      → Ending job it fs env final code st next
+  follows {code = code} {rest = rest} {st = st} {st' = st'} n first e = record {
+    exit = e.exit;
+    known = e.known;
+    state = e.state;
+    steps = suc (n + e.steps);
+    ends = both;
+    related = e.related;
+    fine = e.fine;
+  }
+    where
+      both : (k : ℕ) → suc (n + e.steps) ≤ k → run fs it.size k code st ≡ result e.exit e.state
+      both zero h = absurd (omega h)
+      both (suc k) h = first k (omega h) ∙ e.ends k (omega h)
+
+  -- After n steps the code is left.
+  pub leaves : {env : Env} {final : Arrays} {code : Code} {st st' : State} {next : Next} (n : ℕ) (e : Exit) (s : Known)
+      → ((k : ℕ) → n ≤ k → run fs it.size (suc k) code st ≡ result e st')
+      → Related job it env final s st'
+      → next e s ≡ true
+      → Ending job it fs env final code st next
+  leaves {code = code} {st = st} {st' = st'} n e s first r fine = record {
+    exit = e;
+    known = s;
+    state = st';
+    steps = suc n;
+    ends = both;
+    related = r;
+    fine = fine;
+  }
+    where
+      both : (k : ℕ) → suc n ≤ k → run fs it.size k code st ≡ result e st'
+      both zero h = absurd (omega h)
+      both (suc k) h = first k (omega h)
+
+  -- A block's code and then the code behind it.
+  then_goes : {env : Env} {final : Arrays} {code body rest : Code} {st inner : State} {next : Next}
+      (outer : List ℕ) (go : Known → Bool)
+      → ((k : ℕ)
+        → run fs it.size (suc k) code st
+          ≡ leave (run fs it.size k body inner) (λ st'. run fs it.size k rest (with_stack outer st')))
+      → ((s' : Known) (st' : State)
+        → Related job it env final s' st'
+        → go s' ≡ true
+        → Ending job it fs env final rest (with_stack outer st') next)
+      → Ending job it fs env final body inner (after_block next go)
+      → Ending job it fs env final code st next
+  unfolding after_block
+  then_goes {env} {final} {code} {body} {rest} {st} {inner} {next} outer go runs on
+      (record { exit = e; known = s'; state = st'; steps = n; ends = ends; related = r; fine = fine }) =
+      by_exit e ends fine
+    where
+      by_exit : (e : Exit)
+          → ((k : ℕ) → n ≤ k → run fs it.size k body inner ≡ result e st')
+          → after_block next go e s' ≡ true
+          → Ending job it fs env final code st next
+      by_exit ended ends fine = follows n (λ k h. runs k ∙ rw (ends k h) refl) (on s' st' r fine)
+      by_exit (jumped zero) ends fine = follows n (λ k h. runs k ∙ rw (ends k h) refl) (on s' st' r fine)
+      by_exit (jumped (suc l)) ends fine = leaves n (jumped l) s' (λ k h. runs k ∙ rw (ends k h) refl) r fine
+      by_exit returned ends fine = leaves n returned s' (λ k h. runs k ∙ rw (ends k h) refl) r fine
+
+  pub block-sound : (n : ℕ) (body rest : Code)
+      → Sound job it setup fs n body
+      → Sound job it setup fs n rest
+      → Sound job it setup fs (suc n) (block body rest)
+  unfolding walk run
+  block-sound n body rest ih ih' env final s next st h r =
+      then_goes st.stack (λ s'. walk job fs n rest (record s' { stack = map (lasting []) s.stack }) next) (λ k. refl)
+        (λ s' st' r' h'. ih' env final _ next _ h' (outside s.stack st.stack s' st' r.stack r'))
+        (ih env final _ _ _ h (inside s st r))
+
+  pub if_else-sound : (n : ℕ) (first other rest : Code)
+      → Sound job it setup fs n first
+      → Sound job it setup fs n other
+      → Sound job it setup fs n rest
+      → Sound job it setup fs (suc n) (if_else first other rest)
+  unfolding walk run
+  if_else-sound n first other rest ih_first ih_other ih' env final (record {
+        stack = v ∷ deep; locals = sl; globals = sg; facts = sf; lengths = sn; plan = sp; dirty = sd
+      }) next (record { stack = w ∷ below; locals = tl; globals = tg; memory = tm; choices = tc }) h r =
+      let s : Known = record {
+          stack = [];
+          locals = sl;
+          globals = sg;
+          facts = sf;
+          lengths = sn;
+          plan = sp;
+          dirty = sd;
+        } in
+      let st : State = record { stack = []; locals = tl; globals = tg; memory = tm; choices = tc } in
+      let related : Related job it env final s st = record {
+          start = r.start;
+          now = r.now;
+          stack = tt;
+          locals = r.locals;
+          globals = r.globals;
+          world = r.world;
+        } in
+      let go : Known → Bool = λ s'. walk job fs n rest (record s' { stack = map (lasting []) deep }) next in
+      let (s', r', h') =
+        fork-sound job it setup env final v s
+          (λ taken s'. walk job fs n (cond taken first other) s' (after_block next go)) st w related h r.stack.0 in
+      let on : (s' : Known) (st' : State)
+          → Related job it env final s' st'
+          → go s' ≡ true
+          → Ending job it fs env final rest (with_stack below st') next =
+        λ s' st' r' h'. ih' env final _ next _ h' (outside deep below s' st' r.stack.1 r') in
+      by_test (eqb w 0)
+        (λ e.
+          then_goes below go (λ k. rw e refl) on (ih_other env final s' _ st (rw e at h') r'))
+        λ e. then_goes below go (λ k. rw e refl) on (ih_first env final s' _ st (rw e at h') r')
+  if_else-sound n first other rest _ _ _ env final (record { stack = []; .. }) next st h r = absurd (grind_qf h)
+  if_else-sound n first other rest _ _ _ env final (record { stack = _ ∷ _; .. }) next (record { stack = []; .. }) h r =
+      absurd r.stack
+
+  -- A callee starts with its arguments and zeros.
+  entered : {env : Env} {final : Arrays} (s : Known) (st : State) (g : Function)
+      → Related job it env final s st
+      → Related job it env final
+        (record s { stack = []; locals = reverse (take (length g.takes) s.stack) ++ zeros g.locals }) (enter g st)
+  unfolding zeros
+  entered {env} s st g r = record {
+    start = r.start;
+    now = r.now;
+    stack = tt;
+    locals =
+      append-All env r.start _ _ _ _
+        (reverse-All env r.start _ _ (take-All env r.start (length g.takes) s.stack st.stack r.stack))
+        (zeros-All env r.start g.locals);
+    globals = r.globals;
+    world = r.world;
+  }
+
+  pub call-sound : (n f : ℕ) (rest : Code)
+      → ((code : Code) → Sound job it setup fs n code)
+      → Sound job it setup fs (suc n) (call f rest)
+  unfolding walk run after_call
+  call-sound n f rest ih env final s next st h r =
+      let (g, is, h) = found (get_function fs f) callee h in
+      let passed = and_left (leb (length g.takes) (length s.stack)) _ h in
+      let inner = and_right (leb (length g.takes) (length s.stack)) _ h in
+      let passed : leb (length g.takes) (length st.stack) ≡ true =
+        rw (← length-All env r.start s.stack st.stack r.stack) passed in
+      by_exit g
+        (λ k. find_is fs f g (calls k) is ∙ rw passed refl)
+        (ih g.body env final _ (after_call (after g)) _ inner (entered s st g r))
+    where
+      after : Function → Shape → Known → Bool
+      after g v s' = walk job fs n rest
+          (record s' {
+            stack = v ∷ map (lasting []) (drop (length g.takes) s.stack);
+            locals = map (lasting []) s.locals;
+          })
+          next
+      callee : Function → Bool
+      callee g =
+          leb (length g.takes) (length s.stack)
+          && walk job fs n g.body
+            (record s { stack = []; locals = reverse (take (length g.takes) s.stack) ++ zeros g.locals })
+            (after_call (after g))
+      calls : ℕ → Function → Result
+      calls k g =
+          cond (leb (length g.takes) (length st.stack))
+            (back st (drop (length g.takes) st.stack) (run fs it.size k g.body (enter g st))
+              λ st'. run fs it.size k rest st')
+            stuck
+      answered : (g : Function) (m : ℕ) (s' : Known) (st' : State)
+          → ((k : ℕ)
+            → m ≤ k
+            → run fs it.size (suc k) (call f rest) st
+              ≡ answer st (drop (length g.takes) st.stack) st' (λ st'. run fs it.size k rest st'))
+          → Related job it env final s' st'
+          → elim s'.stack as (λ _. Bool) [ [] ↦ false | v ∷ _ ↦ after g v s' ] ≡ true
+          → Ending job it fs env final (call f rest) st next
+      answered g m (record { stack = []; .. }) st' runs r' fine = absurd (grind_qf fine)
+      answered g m (record { stack = _ ∷ _; .. }) (record { stack = []; .. }) runs r' fine = absurd r'.stack
+      answered g m (record { stack = v ∷ _; .. }) (record { stack = w ∷ _; .. }) runs r' fine =
+          follows m runs
+            (ih rest env final _ next _ fine
+              (record {
+                start = r'.start;
+                now = r'.now;
+                stack = (
+                  r'.stack.0,
+                  lasting-All env r.start r'.start [] _ _ (nothing_kept r.start r'.start)
+                    (drop-All env r.start (length g.takes) s.stack st.stack r.stack));
+                locals = lasting-All env r.start r'.start [] s.locals st.locals (nothing_kept r.start r'.start) r.locals;
+                globals = r'.globals;
+                world = r'.world;
+              }))
+      by_exit : (g : Function)
+          → ((k : ℕ)
+            → run fs it.size (suc k) (call f rest) st
+              ≡ back st (drop (length g.takes) st.stack) (run fs it.size k g.body (enter g st))
+                (λ st'. run fs it.size k rest st'))
+          → Ending job it fs env final g.body (enter g st) (after_call (after g))
+          → Ending job it fs env final (call f rest) st next
+      by_exit g runs (record {
+            exit = ended; known = s'; state = st'; steps = m; ends = ends; related = r'; fine = fine
+          }) =
+          answered g m s' st' (λ k h. runs k ∙ rw (ends k h) refl) r' fine
+      by_exit g runs (record {
+            exit = returned; known = s'; state = st'; steps = m; ends = ends; related = r'; fine = fine
+          }) =
+          answered g m s' st' (λ k h. runs k ∙ rw (ends k h) refl) r' fine
+      by_exit g runs (record {
+            exit = jumped zero; known = s'; state = st'; steps = m; ends = ends; related = r'; fine = fine
+          }) =
+          answered g m s' st' (λ k h. runs k ∙ rw (ends k h) refl) r' fine
+      by_exit g runs (record { exit = jumped (suc _); fine = fine; .. }) = absurd (grind_qf fine)

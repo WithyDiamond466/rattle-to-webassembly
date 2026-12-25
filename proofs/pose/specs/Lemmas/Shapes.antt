@@ -1,0 +1,282 @@
+-- Lists of values that have their shapes, and what stays true of them from one turn of a loop to the next.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.pose.specs.Check use
+    Fact, Shape, any, below, covers, covers_one, flag, has, lacks, lasting, lasting_facts, less, num, put_shape,
+    put_term, real, same_list, steady, vec
+from Rattle.pose.specs.Lemmas.Numbers use count-lacks, count-put, eq_of, same_num-sound
+from Rattle.pose.specs.Lemmas.Related use All, Holds, Spells
+from Rattle.pose.specs.Lemmas.Terms use Agree, Facts, eval-put, eval-steady, same_term-sound
+from Rattle.pose.specs.Plan use Arrays, Env, Num, Term, bind, count, eval
+from native.Bool use eqb
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, reverse, reverse_aux, ◌++◌, ◌∷◌
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+pub and_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_left true b h = refl
+and_left false b h = h
+
+pub and_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_right true b h = h
+and_right false b h = absurd (grind_qf h)
+
+pub same_list-sound : (l l' : List ℕ) → same_list l l' ≡ true → l ≡ l'
+unfolding same_list
+same_list-sound [] [] h = refl
+same_list-sound (x ∷ l) (y ∷ l') h =
+    grind (h, eq_of x y (and_left _ _ h), same_list-sound l l' (and_right (eqb x y) _ h))
+same_list-sound [] (_ ∷ _) h = absurd (grind_qf h)
+same_list-sound (_ ∷ _) [] h = absurd (grind_qf h)
+
+mod _ (env : Env) (start : Arrays) where
+  pub get-All : (l : List Shape) (l' : List ℕ) (x : ℕ)
+      → All env start l l'
+      → Holds env start (get_or l x any) (get_or l' x 0)
+  get-All [] [] x h = tt
+  get-All (_ ∷ _) (_ ∷ _) zero h = h.0
+  get-All (_ ∷ l) (_ ∷ l') (suc x) h = get-All l l' x h.1
+  get-All [] (_ ∷ _) x h = absurd h
+  get-All (_ ∷ _) [] x h = absurd h
+
+  pub set-All : (l : List Shape) (l' : List ℕ) (x : ℕ) (a : Shape) (v : ℕ)
+      → Holds env start a v
+      → All env start l l'
+      → All env start (set l x a) (set l' x v)
+  set-All [] [] x a v h all = tt
+  set-All (_ ∷ _) (_ ∷ _) zero a v h all = (h, all.1)
+  set-All (_ ∷ l) (_ ∷ l') (suc x) a v h all = (all.0, set-All l l' x a v h all.1)
+  set-All [] (_ ∷ _) x a v h all = absurd all
+  set-All (_ ∷ _) [] x a v h all = absurd all
+
+  pub length-All : (l : List Shape) (l' : List ℕ) → All env start l l' → length l ≡ length l'
+  length-All [] [] h = refl
+  length-All (_ ∷ l) (_ ∷ l') h = grind_qf (length-All l l' h.1)
+  length-All [] (_ ∷ _) h = absurd h
+  length-All (_ ∷ _) [] h = absurd h
+
+  pub append-All : (l m : List Shape) (l' m' : List ℕ)
+      → All env start l l'
+      → All env start m m'
+      → All env start (l ++ m) (l' ++ m')
+  append-All [] m [] m' h h' = h'
+  append-All (_ ∷ l) m (_ ∷ l') m' h h' = (h.0, append-All l m l' m' h.1 h')
+  append-All [] m (_ ∷ _) m' h h' = absurd h
+  append-All (_ ∷ _) m [] m' h h' = absurd h
+
+  pub drop-All : (n : ℕ) (l : List Shape) (l' : List ℕ)
+      → All env start l l'
+      → All env start (drop n l) (drop n l')
+  drop-All zero l l' h = h
+  drop-All (suc n) [] [] h = tt
+  drop-All (suc n) (_ ∷ l) (_ ∷ l') h = drop-All n l l' h.1
+  drop-All (suc n) [] (_ ∷ _) h = absurd h
+  drop-All (suc n) (_ ∷ _) [] h = absurd h
+
+  pub take-All : (n : ℕ) (l : List Shape) (l' : List ℕ)
+      → All env start l l'
+      → All env start (take n l) (take n l')
+  take-All zero l l' h = tt
+  take-All (suc n) [] [] h = tt
+  take-All (suc n) (_ ∷ l) (_ ∷ l') h = (h.0, take-All n l l' h.1)
+  take-All (suc n) [] (_ ∷ _) h = absurd h
+  take-All (suc n) (_ ∷ _) [] h = absurd h
+
+  reverse_onto-All : (l m : List Shape) (l' m' : List ℕ)
+      → All env start l l'
+      → All env start m m'
+      → All env start (reverse_aux l m) (reverse_aux l' m')
+  reverse_onto-All [] m [] m' h h' = h'
+  reverse_onto-All (a ∷ l) m (v ∷ l') m' h h' = reverse_onto-All l (a ∷ m) l' (v ∷ m') h.1 (h.0, h')
+  reverse_onto-All [] m (_ ∷ _) m' h h' = absurd h
+  reverse_onto-All (_ ∷ _) m [] m' h h' = absurd h
+
+  pub reverse-All :
+      (l : List Shape) (l' : List ℕ) → All env start l l' → All env start (reverse l) (reverse l')
+  reverse-All l l' h = reverse_onto-All l [] l' [] h tt
+
+  pub zeros-All : (n : ℕ) → All env start (replicate n (num (Num.lit 0))) (replicate n 0)
+  unfolding replicate
+  zeros-All zero = tt
+  zeros-All (suc n) = (refl, zeros-All n)
+
+  pub covers-All : (l m : List Shape) (l' : List ℕ)
+      → covers l m ≡ true
+      → All env start m l'
+      → All env start l l'
+  unfolding covers covers_one
+  covers-All [] [] [] c h = tt
+  covers-All (a ∷ l) (b ∷ m) (v ∷ l') c h =
+      (one a b (and_left _ _ c) h.0, covers-All l m l' (and_right (covers_one a b) _ c) h.1)
+    where
+      one : (a b : Shape) → covers_one a b ≡ true → Holds env start b v → Holds env start a v
+      one any b c h = tt
+      one (num m) (num n) c h = rw (same_num-sound m n c) h
+      one (real t) (real u) c h = rw (same_term-sound t u c) h
+      one (vec p q r s) (vec p' q' r' s') c h =
+          let p_is : p ≡ p' = same_term-sound p p' (grind c) in
+          let q_is : q ≡ q' = same_term-sound q q' (grind c) in
+          let r_is : r ≡ r' = same_term-sound r r' (grind c) in
+          let s_is : s ≡ s' = same_term-sound s s' (grind c) in
+          rw (p_is, q_is, r_is, s_is) h
+      one _ _ c h = absurd (grind_qf c)
+  covers-All [] [] (_ ∷ _) c h = absurd h
+  covers-All [] (_ ∷ _) _ c h = absurd (grind_qf c)
+  covers-All (_ ∷ _) [] _ c h = absurd (grind_qf c)
+  covers-All (_ ∷ _) (_ ∷ _) [] c h = absurd h
+
+-- ---- From the arrays of one turn to those of the next
+
+pub lasting-Holds : (env : Env) (a b : Arrays) (kept : List ℕ) (s : Shape) (v : ℕ)
+    → Agree kept a b
+    → Holds env a s v
+    → Holds env b (lasting kept s) v
+unfolding lasting
+lasting-Holds env a b kept any v same h = tt
+lasting-Holds env a b kept (num n) v same h = h
+lasting-Holds env a b kept (flag _ _) v same h = tt
+lasting-Holds env a b kept (real t) v same h = go (steady kept t) refl
+  where
+    go : (c : Bool) → steady kept t ≡ c → Holds env b (cond c (real t) any) v
+    go false _ = tt
+    go true c = (h.0, h.1 ∙ eval-steady env a b kept t same c)
+lasting-Holds env a b kept (vec p q r s) v same h =
+    go (steady kept p && steady kept q && steady kept r && steady kept s) refl
+  where
+    go : (c : Bool)
+        → (steady kept p && steady kept q && steady kept r && steady kept s) ≡ c
+        → Holds env b (cond c (vec p q r s) any) v
+    go false _ = tt
+    go true c =
+        let one : (t : Term) (w : ℕ) → steady kept t ≡ true → Spells w (eval env a t) → Spells w (eval env b t) =
+          λ t w c h. (h.0, h.1 ∙ eval-steady env a b kept t same c) in
+        (one p _ (grind c) h.0, one q _ (grind c) h.1, one r _ (grind c) h.2, one s _ (grind c) h.3)
+
+pub lasting-All : (env : Env) (a b : Arrays) (kept : List ℕ) (l : List Shape) (l' : List ℕ)
+    → Agree kept a b
+    → All env a l l'
+    → All env b (map (lasting kept) l) l'
+lasting-All env a b kept [] [] same h = tt
+lasting-All env a b kept (x ∷ l) (v ∷ l') same h =
+    (lasting-Holds env a b kept x v same h.0, lasting-All env a b kept l l' same h.1)
+lasting-All env a b kept [] (_ ∷ _) same h = absurd h
+lasting-All env a b kept (_ ∷ _) [] same h = absurd h
+
+-- Nothing is kept of the arrays, so any two states agree.
+pub nothing_kept : (a b : Arrays) → Agree [] a b
+unfolding has
+nothing_kept a b x h = absurd (grind_qf h)
+
+-- A shape at the next turn, with the variable x there, is the shape with x's new value put for it. No flag lasts.
+mod _ (env : Env) (a b : Arrays) (kept : List ℕ) (x : ℕ) (m : Num) (same : Agree kept a b) where
+  entered : (t : Term) (w : ℕ)
+      → steady kept t ≡ true
+      → Spells w (eval env a (put_term x m t))
+      → Spells w (eval (bind x (count env m) env) b t)
+  entered t w c h = (h.0, h.1 ∙ eval-put env a x m t ∙ eval-steady (bind x (count env m) env) a b kept t same c)
+
+  left_with : (t : Term) (w : ℕ)
+      → steady kept t ≡ true
+      → Spells w (eval (bind x (count env m) env) a t)
+      → Spells w (eval env b (put_term x m t))
+  left_with t w c h =
+      (h.0, h.1 ∙ eval-steady (bind x (count env m) env) a b kept t same c ∙ sym (eval-put env b x m t))
+
+  pub enter-All : (l : List Shape) (l' : List ℕ)
+      → All env a (map (put_shape x m) (map (lasting kept) l)) l'
+      → All (bind x (count env m) env) b (map (lasting kept) l) l'
+  unfolding lasting put_shape
+  enter-All [] [] h = tt
+  enter-All (s ∷ l) (v ∷ l') h = (one s h.0, enter-All l l' h.1)
+    where
+      one : (s : Shape)
+          → Holds env a (put_shape x m (lasting kept s)) v
+          → Holds (bind x (count env m) env) b (lasting kept s) v
+      one any h = tt
+      one (num n) h = rw (← count-put env x m n) h
+      one (flag _ _) h = tt
+      one (real t) h = go (steady kept t) refl h
+        where
+          go : (c : Bool)
+              → steady kept t ≡ c
+              → Holds env a (put_shape x m (cond c (real t) any)) v
+              → Holds (bind x (count env m) env) b (cond c (real t) any) v
+          go false _ _ = tt
+          go true c h = entered t v c h
+      one (vec p q r s) h = go (steady kept p && steady kept q && steady kept r && steady kept s) refl h
+        where
+          go : (c : Bool)
+              → (steady kept p && steady kept q && steady kept r && steady kept s) ≡ c
+              → Holds env a (put_shape x m (cond c (vec p q r s) any)) v
+              → Holds (bind x (count env m) env) b (cond c (vec p q r s) any) v
+          go false _ _ = tt
+          go true c h =
+              (entered p _ (grind c) h.0, entered q _ (grind c) h.1, entered r _ (grind c) h.2, entered s _ (grind c) h.3)
+  enter-All [] (_ ∷ _) h = absurd h
+  enter-All (_ ∷ _) [] h = absurd h
+
+  pub leave-All : (l : List Shape) (l' : List ℕ)
+      → All (bind x (count env m) env) a (map (lasting kept) l) l'
+      → All env b (map (put_shape x m) (map (lasting kept) l)) l'
+  unfolding lasting put_shape
+  leave-All [] [] h = tt
+  leave-All (s ∷ l) (v ∷ l') h = (one s h.0, leave-All l l' h.1)
+    where
+      one : (s : Shape)
+          → Holds (bind x (count env m) env) a (lasting kept s) v
+          → Holds env b (put_shape x m (lasting kept s)) v
+      one any h = tt
+      one (num n) h = rw (count-put env x m n) h
+      one (flag _ _) h = tt
+      one (real t) h = go (steady kept t) refl h
+        where
+          go : (c : Bool)
+              → steady kept t ≡ c
+              → Holds (bind x (count env m) env) a (cond c (real t) any) v
+              → Holds env b (put_shape x m (cond c (real t) any)) v
+          go false _ _ = tt
+          go true c h = left_with t v c h
+      one (vec p q r s) h = go (steady kept p && steady kept q && steady kept r && steady kept s) refl h
+        where
+          go : (c : Bool)
+              → (steady kept p && steady kept q && steady kept r && steady kept s) ≡ c
+              → Holds (bind x (count env m) env) a (cond c (vec p q r s) any) v
+              → Holds env b (put_shape x m (cond c (vec p q r s) any)) v
+          go false _ _ = tt
+          go true c h =
+              (left_with p _ (grind c) h.0, left_with q _ (grind c) h.1, left_with r _ (grind c) h.2,
+                left_with s _ (grind c) h.3)
+  leave-All [] (_ ∷ _) h = absurd h
+  leave-All (_ ∷ _) [] h = absurd h
+
+pub lasting_facts-Facts : (env : Env) (a b : Arrays) (x v : ℕ) (facts : List Fact)
+    → Facts env a facts
+    → Facts env b (lasting_facts x facts) × Facts (bind x v env) b (lasting_facts x facts)
+unfolding lasting_facts
+lasting_facts-Facts env a b x v [] h = (tt, tt)
+lasting_facts-Facts env a b x v (record { test = below _ _; holds = _ } ∷ facts) h =
+    lasting_facts-Facts env a b x v facts h.1
+lasting_facts-Facts env a b x v (record { test = less m n; holds = r } ∷ facts) h =
+    go (lacks x m && lacks x n) refl (lasting_facts-Facts env a b x v facts h.1)
+  where
+    go : (c : Bool)
+        → (lacks x m && lacks x n) ≡ c
+        → Facts env b (lasting_facts x facts) × Facts (bind x v env) b (lasting_facts x facts)
+        → Facts env b (cond c (record { test = less m n; holds = r } ∷ lasting_facts x facts) (lasting_facts x facts))
+          × Facts (bind x v env) b (cond c (record { test = less m n; holds = r } ∷ lasting_facts x facts) (lasting_facts x facts))
+    go false _ ih = ih
+    go true c ih = (
+        (h.0, ih.0),
+        (rw (count-lacks env x v m (and_left _ _ c), count-lacks env x v n (and_right (lacks x m) _ c)) h.0, ih.1))
+
+cond_again : (c : Bool) (p q r : ℕ) → cond c p (cond c q r) ≡ cond c p r
+cond_again true p q r = refl
+cond_again false p q r = refl
+
+pub bind_again : (env : Env) (x a b : ℕ) → bind x b (bind x a env) ≡ bind x b env
+bind_again env x a b =
+    let twice : ℕ → ℕ = λ y. cond (eqb y x) b (cond (eqb y x) a (env.vars y)) in
+    let once : ℕ → ℕ = λ y. cond (eqb y x) b (env.vars y) in
+    let same : twice ≡ once = fun_ext λ y. cond_again (eqb y x) b a (env.vars y) in
+    ap (λ (f : ℕ → ℕ). record env { vars = f }) same

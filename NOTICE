@@ -1,0 +1,35 @@
+Rattle to WebAssembly
+Licensed under the Apache License 2.0 (LICENSE).
+
+Rattle
+Copyright 2026 Anthropic PBC
+This project works with Rattle, its proof assistant AnTT and its library, in the version of
+https://github.com/rattle-foundation/rattle, release v0.1.0-preview.3, commit
+5e4eded2ac5599c3f13a62d70219694c4853e85e, Apache License 2.0. That repository is a modified version of
+Anthropic's Rattle (https://github.com/anthropics/rattle) and of Open Rattle
+(https://github.com/openrattleorg/rattle), maintained by volunteers.
+- gen/table_listings/lib.rt is adapted from rattle/compiler/backend/abi/tables/listings/line.rt. Its
+  tables were made empty, and the types that they need were put beside them.
+- The statements of a few small lemmas and contracts, in proofs/ and in gen/wasmgen/writer.rt, follow
+  those of the compiler's encoding crate and of its x86 model.
+- The proofs use the library's theory of floating-point numbers, RattleIeee, and its other logic
+  libraries. None of them is copied here.
+- scripts/build.sh builds the compiler's optimizer (rattle/compiler/backend/passes/optimize) from the
+  downloaded source with one constant changed, FEW_TURNS from 8 to 16. Neither version is copied here.
+
+GordonSmith/rattle (https://github.com/GordonSmith/rattle), Apache License 2.0
+A fork with a WebAssembly backend for whole 32-bit numbers and proofs about it. The idea of taking MIR's
+structured control straight to WebAssembly's comes from there, and the wording of one error message. The
+rest of the code was written for this project.
+
+The WebAssembly specification (https://webassembly.github.io/spec/), by the WebAssembly Community Group
+The definitions in proofs/pose/specs/Wasm.antt, proofs/pose/specs/Decode.antt and
+proofs/writer/specs/Lib.antt say in AnTT what the standard says in words and rules.
+
+The poem in examples/words.rt is by Charles Bowen (1835-1894) and in the public domain.
+
+scripts/setup.sh downloads qemu (GPL-2.0), the GNU C library (LGPL-2.1), libgcc (GPL-3.0 with the
+runtime exception) and Rattle's release from their publishers. None of them is part of this repository.
+
+This project is not affiliated with or endorsed by Anthropic PBC, the Rattle Foundation's contributors,
+the Open Rattle contributors or the author of GordonSmith/rattle.

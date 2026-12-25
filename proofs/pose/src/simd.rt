@@ -1,0 +1,176 @@
+//! The pose function of plain.rt with vectors of four.
+//!
+//! `frame` has no `requires`. It looks at the lengths once, and gives `false` if they don't fit.
+
+use std::num::MaybeNan;
+use std::simd::f32x4;
+use std::simd::prelude::*;
+
+ghost { from Rattle.pose.specs.Lemmas.Vectors use Row, combined };
+ghost { from Rattle.pose.specs.Plan use Arrays, Env, means };
+ghost { from Rattle.pose.specs.Pose use plan };
+ghost { from Rattle.pose.specs.Source use Given, Held, Holds, Promise, Reals, stored };
+ghost { from RattleIeee.Float use canonicalize };
+ghost { from std.List use map };
+
+const N: usize = 50;
+const E: usize = 14;
+
+/// A float that may be a NaN, since nothing is known of the caller's numbers.
+type Real = MaybeNan<f32>;
+
+#[inline]
+#[total]
+fn load(s: &[f32], at: usize) -> f32x4
+    requires { at + 4 ≤ length s.now }
+    ensures { (x : Reals) → Holds s.now x → Row result (λ j. x (at + j)) }
+{
+    unsafe { f32x4::from_slice_unchecked(&s[at..]) }
+}
+
+#[inline]
+#[total]
+fn store(v: f32x4, s: &mut [f32], at: usize)
+    requires { at + 4 ≤ length s.old }
+    ensures { (f x : Reals) → Row v f → Holds s.old x → Holds s.new (stored 4 at f x) }
+{
+    unsafe { v.copy_to_slice_unchecked(&mut s[at..]) }
+}
+
+#[inline]
+#[total]
+fn get(from: &[f32], at: usize) -> Real
+    requires { at < length from.now }
+    ensures { (x : Reals) → Holds from.now x → result ≡ x at }
+{
+    Real::new(from[at])
+}
+
+#[inline]
+#[total]
+fn splat(x: Real) -> f32x4
+    ensures { Row result (λ _. x) }
+{
+    f32x4::splat(f32::from_bits(x.to_bits()))
+}
+
+#[inline]
+#[total]
+fn four(x: Real, y: Real, z: Real, v: Real) -> f32x4
+    ensures { map canonicalize result ≡ x ∷ y ∷ z ∷ v ∷ [] }
+{
+    f32x4::from_array([
+        f32::from_bits(x.to_bits()),
+        f32::from_bits(y.to_bits()),
+        f32::from_bits(z.to_bits()),
+        f32::from_bits(v.to_bits()),
+    ])
+}
+
+/// Column `c` of `m * v`.
+#[inline]
+#[total]
+fn column(m0: f32x4, m1: f32x4, m2: f32x4, m3: f32x4, x: Real, y: Real, z: Real, v: Real) -> f32x4
+    ensures {
+        (f g h k : Reals) → Row m0 f → Row m1 g → Row m2 h → Row m3 k → Row result (combined f g h k x y z v)
+    }
+{
+    m0 * splat(x) + m1 * splat(y) + m2 * splat(z) + m3 * splat(v)
+}
+
+#[inline]
+#[total]
+fn all(
+    a: &[f32],
+    b: &[f32],
+    p: &[f32],
+    parent: &[i32],
+    inv: &[f32],
+    w: &mut [f32],
+    out: &mut [f32],
+    t: Real,
+    solves: u32,
+)
+    requires poses { (200 ≤ length a.now) × (200 ≤ length b.now) × (150 ≤ length p.now) }
+    requires bones { (50 ≤ length parent.now) × (800 ≤ length inv.now) }
+    requires room { (11200 ≤ length w.old) × (11200 ≤ length out.old) }
+    ensures {
+        (env : Env) (x : Arrays) → Given parent.now t solves env → Held a.now b.now p.now inv.now w.old out.old x
+            → Held a.now b.now p.now inv.now w.new out.new (means env plan x)
+    }
+{
+    let mut e = 0usize;
+    while e < E {
+        let k = (t + Real::new(e as u16 as f32) * 0.07) % 1.0;
+        let mut solve = 0u32;
+        while solve < solves {
+            let mut i = 0usize;
+            while i < N {
+                let one: Real = 1.0;
+                let (qa, qb) = (load(a, i * 4), load(b, i * 4));
+                let d = (qa * qb).reduce_sum();
+                let g = if d < 0.0 { -k } else { k };
+                let q = qa * splat(one - k) + qb * splat(g);
+                let u = (q * splat(one / Real::new((q * q).reduce_sum()).sqrt())).to_array();
+                let (x, y, z, v) = (Real::new(u[0]), Real::new(u[1]), Real::new(u[2]), Real::new(u[3]));
+                let (x2, y2, z2) = (x + x, y + y, z + z);
+                let at = (e * N + i) * 16;
+                // A parent below 0 is a large number here, so one comparison finds both a root and a wrong number.
+                let up = parent[i].cast_unsigned() as usize;
+                if up < N {
+                    let o = (e * N + up) * 16;
+                    let (m0, m1, m2, m3) = (load(w, o), load(w, o + 4), load(w, o + 8), load(w, o + 12));
+                    store(column(m0, m1, m2, m3, one - y * y2 - z * z2, x * y2 + v * z2, x * z2 - v * y2, 0.0), w, at);
+                    store(column(m0, m1, m2, m3, x * y2 - v * z2, one - x * x2 - z * z2, y * z2 + v * x2, 0.0), w, at + 4);
+                    store(column(m0, m1, m2, m3, x * z2 + v * y2, y * z2 - v * x2, one - x * x2 - y * y2, 0.0), w, at + 8);
+                    store(column(m0, m1, m2, m3, get(p, i * 3), get(p, i * 3 + 1), get(p, i * 3 + 2), 1.0), w, at + 12);
+                } else {
+                    store(four(one - y * y2 - z * z2, x * y2 + v * z2, x * z2 - v * y2, 0.0), w, at);
+                    store(four(x * y2 - v * z2, one - x * x2 - z * z2, y * z2 + v * x2, 0.0), w, at + 4);
+                    store(four(x * z2 + v * y2, y * z2 - v * x2, one - x * x2 - y * y2, 0.0), w, at + 8);
+                    store(four(get(p, i * 3), get(p, i * 3 + 1), get(p, i * 3 + 2), 1.0), w, at + 12);
+                }
+                i += 1;
+            }
+            solve += 1;
+        }
+        let mut i = 0usize;
+        while i < N {
+            let (at, j) = ((e * N + i) * 16, i * 16);
+            let (m0, m1, m2, m3) = (load(w, at), load(w, at + 4), load(w, at + 8), load(w, at + 12));
+            let mut c = 0usize;
+            while c < 4 {
+                let f = j + c * 4;
+                store(column(m0, m1, m2, m3, get(inv, f), get(inv, f + 1), get(inv, f + 2), get(inv, f + 3)), out, at + c * 4);
+                c += 1;
+            }
+            i += 1;
+        }
+        e += 1;
+    }
+}
+
+/// Whatever the arguments are, this never reads or writes outside them, never panics, and ends.
+#[total]
+pub fn frame(
+    a: &[f32],
+    b: &[f32],
+    p: &[f32],
+    parent: &[i32],
+    inv: &[f32],
+    w: &mut [f32],
+    out: &mut [f32],
+    t: f32,
+    solves: u32,
+) -> bool
+    ensures { Promise a.now b.now p.now parent.now inv.now w.old out.old t solves result w.new out.new }
+{
+    if a.len() < N * 4 || b.len() < N * 4 || p.len() < N * 3 || parent.len() < N {
+        return false;
+    }
+    if inv.len() < N * 16 || w.len() < E * N * 16 || out.len() < E * N * 16 {
+        return false;
+    }
+    all(a, b, p, parent, inv, w, out, Real::new(t), solves);
+    true
+}

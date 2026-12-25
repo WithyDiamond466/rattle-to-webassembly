@@ -1,0 +1,79 @@
+-- The claim about a finished module and its source, `plain::frame` or `simd::frame`, which have the same contract.
+-- `docs/ONE-MODULE.md` says it in words. Like `Same`, this file has to be read and believed.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌^◌
+from Rattle.pose.specs.Decode use decode
+from Rattle.pose.specs.Plan use value
+from Rattle.pose.specs.Pose use pose
+from Rattle.pose.specs.Same use Call, Ends, Proper, Sealed, Typed, Within, argument
+from Rattle.pose.specs.Source use Promise
+from Rattle.pose.specs.Wasm use Memory, Module, State, bit, word
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, binary32, canonicalize
+from RattleIntegers.Integer use difference, pos, ℤ
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true
+from std.List use List, Mem, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+use Rattle.pose.specs.Plan as Plan
+use Rattle.pose.specs.Pose as Pose
+
+-- ---- The same call, for the source
+
+abbrev pub listed : {A : Type 0} → ℕ → (ℕ → A) → List A
+listed zero f = []
+listed (suc n) f = f zero ∷ listed n (λ j. f (suc j))
+
+-- 32 bits as an `i32`.
+abbrev pub signed : ℕ → ℤ
+signed w = cond (ltb w (2 ^ 31)) (pos w) (difference w (2 ^ 32))
+
+-- The slices that begin at the argument x and have as many elements as the argument x + 1 says.
+abbrev pub words : Call → ℕ → ℕ → ℕ
+words it x j = word it.memory (argument it x + 4 * j)
+
+abbrev pub floats : Call → ℕ → List Float
+floats it x = listed (argument it (x + 1)) (λ j. of_bits binary32 (words it x j))
+
+abbrev pub integers : Call → ℕ → List ℤ
+integers it x = listed (argument it (x + 1)) (λ j. signed (words it x j))
+
+-- What the contract of `frame`, in src/plain.rt and in src/simd.rt, says of its answer, and of `w` and `out` afterwards,
+-- when it is called with these arguments. The compiler has proved that contract about the MIR that it verified.
+abbrev pub FrameGives : Call → (result : Bool) (w out : List Float) → Type 0
+FrameGives it =
+    Promise (floats it Pose.a) (floats it Pose.b) (floats it Pose.p) (integers it Pose.parent) (floats it Pose.inv)
+      (floats it Pose.w) (floats it Pose.out) (of_bits binary32 (argument it Pose.t)) (argument it Pose.solves)
+
+-- ---- The same answer
+
+-- The memory holds these floats in the array x: the same numbers with the same signs, and a NaN for a NaN.
+pub record Shows (it : Call) (m : Memory) (x : ℕ) (l : List Float) : Type 0 where
+  pub as_many : length l ≡ argument it (x + 1)
+  pub alike : (j : ℕ) (v : Float)
+      → get_elem? l j ≡ some v
+      → value (word m (argument it x + 4 * j)) ≡ canonicalize v
+
+pub record Agrees (it : Call) (m : Module) (s : State) : Type 0 where
+  pub answer : (result : Bool) (w out : List Float)
+      → FrameGives it result w out
+      → (s.stack ≡ bit result ∷ []) × Shows it s.memory Pose.w w × Shows it s.memory Pose.out out
+  -- No other byte of the memory has changed, and no global.
+  pub others : (at : ℕ)
+      → ((x : Plan.Array) → Mem x pose.arrays → x.written ≡ true → Within it x x.least at → ⊥)
+      → s.memory at ≡ it.memory at
+  pub globals : s.globals ≡ m.globals
+
+-- These bytes are a module whose exported function `name`, however it is called and whatever NaNs the engine makes, ends
+-- and leaves what `frame` gives.
+pub record SameAsFrame (name bytes : List ℕ) : Type 0 where
+  pub it : Module
+  pub decodes : decode bytes ≡ some it
+  pub closed : Sealed it
+  pub typed : Typed pose it name
+  pub ends : (c : Call)
+      → c.name ≡ name
+      → Proper pose c
+      → (steps : ℕ) × (s : State) × Ends it c steps s × Agrees c it s

@@ -1,0 +1,256 @@
+//! How values of each type are held: as a few wasm values, or as bytes in the function's stack space.
+
+use crate::ValType;
+use crate::long::long;
+use crate::numeric::{Int, Scalar, scalar};
+use layout::{Kind, Layouts, ShapeId};
+use mir::Ty;
+
+/// The most wasm values that one MIR value is split into.
+const MOST: usize = 32;
+/// The most for a type with several variants, where most of them are often unused.
+const MOST_OF_CHOICE: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Int(Int),
+    F32,
+    F64,
+    /// A vector of 16 bytes, by the number of its lanes.
+    Vector(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Leaf {
+    pub(crate) offset: u32,
+    pub(crate) part: Part,
+}
+
+impl Part {
+    pub(crate) fn val_type(self) -> ValType {
+        match self {
+            Part::Int(ty) => ty.val_type(),
+            Part::F32 => ValType::F32,
+            Part::F64 => ValType::F64,
+            Part::Vector(_) => ValType::V128,
+        }
+    }
+
+    pub(crate) fn size(self) -> u32 {
+        match self {
+            Part::Int(ty) => ty.width.div_ceil(8),
+            Part::F32 => 4,
+            Part::F64 => 8,
+            Part::Vector(_) => 16,
+        }
+    }
+
+    /// The logarithm of the size.
+    pub(crate) fn align(self) -> u32 {
+        self.size().trailing_zeros()
+    }
+
+    pub(crate) fn load(self) -> u32 {
+        match self {
+            Part::Int(ty) => match (self.size(), ty.signed) {
+                (1, true) => 0x2C,
+                (1, false) => 0x2D,
+                (2, true) => 0x2E,
+                (2, false) => 0x2F,
+                (4, _) => 0x28,
+                _ => 0x29,
+            },
+            Part::F32 => 0x2A,
+            Part::F64 => 0x2B,
+            Part::Vector(_) => 0xFD0000,
+        }
+    }
+
+    pub(crate) fn store(self) -> u32 {
+        match self {
+            Part::Int(_) => match self.size() {
+                1 => 0x3A,
+                2 => 0x3B,
+                4 => 0x36,
+                _ => 0x37,
+            },
+            Part::F32 => 0x38,
+            Part::F64 => 0x39,
+            Part::Vector(_) => 0xFD000B,
+        }
+    }
+}
+
+/// The wasm values of a type in the order of its fields, or none if it is held as bytes.
+pub(crate) fn leaves(layouts: &Layouts<'_>, id: ShapeId) -> Option<Vec<Leaf>> {
+    let mut out = Vec::new();
+    if split(layouts, id, 0, &mut out) { Some(out) } else { None }
+}
+
+pub(crate) fn part_of(ty: Ty) -> Option<Part> {
+    match scalar(ty)? {
+        Scalar::Unit => None,
+        Scalar::Int(ty) => Some(Part::Int(ty)),
+        Scalar::F32 => Some(Part::F32),
+        Scalar::F64 => Some(Part::F64),
+    }
+}
+
+fn split(layouts: &Layouts<'_>, id: ShapeId, offset: u64, out: &mut Vec<Leaf>) -> bool {
+    match layouts.kind(id) {
+        Kind::Scalar(Ty::Unit) => true,
+        Kind::Scalar(ty) if long(ty).is_some() => {
+            let part = Part::Int(Int { width: 64, signed: false });
+            out.push(Leaf { offset: offset as u32, part });
+            out.push(Leaf { offset: offset as u32 + 8, part });
+            out.len() <= MOST
+        }
+        Kind::Scalar(ty) => {
+            let Some(part) = part_of(ty) else {
+                return false;
+            };
+            out.push(Leaf { offset: offset as u32, part });
+            out.len() <= MOST
+        }
+        Kind::Simd(count) => {
+            let size = layouts.layout(id).size();
+            if size != 16 && size != 32 && size != 64 {
+                return false;
+            }
+            let pieces = size / 16;
+            for index in 0..pieces {
+                let part = Part::Vector((count / pieces) as u32);
+                out.push(Leaf { offset: (offset + index * 16) as u32, part });
+            }
+            out.len() <= MOST
+        }
+        Kind::Array(count) => {
+            if count > MOST as u64 {
+                return false;
+            }
+            let Some(element) = layouts.element(id) else {
+                return count == 0;
+            };
+            let size = layouts.layout(element).size();
+            for index in 0..count {
+                if !split(layouts, element, offset + index * size, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        // It may have bytes that no field shows.
+        Kind::MaybeUninit => false,
+        Kind::Instance => {
+            let Some(shape) = layouts.find_shape(id) else {
+                return false;
+            };
+            if shape.variant_count() != 1 {
+                return split_choice(layouts, id, offset, out);
+            }
+            let Some(count) = shape.field_count(0) else {
+                return false;
+            };
+            for index in 0..count {
+                let (Some(at), Some(field)) = (shape.offset(0, index), layouts.field(id, 0, index)) else {
+                    return false;
+                };
+                if !split(layouts, field, offset + at, out) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+/// A type with several variants has one part for each place in memory that some variant uses. So has its tag, which is
+/// often a value that a field can't have. Where two variants use parts of one size, that is an integer. Where theirs
+/// overlap in another way, the type stays in memory.
+fn split_choice(layouts: &Layouts<'_>, id: ShapeId, offset: u64, out: &mut Vec<Leaf>) -> bool {
+    let Some(shape) = layouts.find_shape(id) else {
+        return false;
+    };
+    let (count, tag) = (shape.variant_count(), shape.tag());
+    let mut all: Vec<Leaf> = Vec::new();
+    if tag.size() != 0 {
+        let Ok((part, at)) = tag_part(tag.size(), tag.offset()) else {
+            return false;
+        };
+        all.push(Leaf { offset: at, part });
+    }
+    for variant in 0..count {
+        let Some(fields) = shape.field_count(variant) else {
+            return false;
+        };
+        for index in 0..fields {
+            let (Some(at), Some(field)) = (shape.offset(variant, index), layouts.field(id, variant, index)) else {
+                return false;
+            };
+            let mut own = Vec::new();
+            if !split(layouts, field, at, &mut own) {
+                return false;
+            }
+            for leaf in own {
+                if !share(&mut all, leaf) || all.len() > MOST_OF_CHOICE {
+                    return false;
+                }
+            }
+        }
+    }
+    all.sort_by(|a, b| a.offset.cmp(&b.offset));
+    for leaf in all {
+        out.push(Leaf { offset: offset as u32 + leaf.offset, part: leaf.part });
+    }
+    count != 0 && out.len() <= MOST
+}
+
+/// Adds a part to those of the other variants, if it fits with them.
+fn share(all: &mut Vec<Leaf>, leaf: Leaf) -> bool {
+    let size = leaf.part.size();
+    for old in all.iter_mut() {
+        if old.offset == leaf.offset && old.part == leaf.part {
+            return true;
+        }
+        if leaf.offset + size <= old.offset || old.offset + old.part.size() <= leaf.offset {
+            continue;
+        }
+        if old.offset != leaf.offset || old.part.size() != size || size > 8 {
+            return false;
+        }
+        old.part = Part::Int(Int { width: size * 8, signed: false });
+        return true;
+    }
+    all.push(leaf);
+    true
+}
+
+/// A tag's form, and where it is.
+pub(crate) fn tag_part(size: u64, offset: u64) -> Result<(Part, u32), String> {
+    if size > 8 || !size.is_power_of_two() {
+        return Err(format!("a tag has {size} bytes"));
+    }
+    Ok((Part::Int(Int { width: size as u32 * 8, signed: false }), offset as u32))
+}
+
+/// Whether some part of a value depends on its variant, so that JavaScript could not tell what it means.
+pub(crate) fn has_choice(layouts: &Layouts<'_>, id: ShapeId) -> bool {
+    match layouts.kind(id) {
+        Kind::Array(_) => layouts.element(id).is_some_and(|it| has_choice(layouts, it)),
+        Kind::Instance => {
+            let Some(shape) = layouts.find_shape(id) else {
+                return false;
+            };
+            if shape.variant_count() != 1 {
+                return true;
+            }
+            for index in 0..shape.field_count(0).unwrap_or(0) {
+                if layouts.field(id, 0, index).is_some_and(|it| has_choice(layouts, it)) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}

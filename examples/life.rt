@@ -1,0 +1,64 @@
+//! The Game of Life. The program keeps the cells and paints them, and life.html shows the picture and calls `step`.
+
+#[derive(Drop)]
+pub struct World {
+    width: usize,
+    height: usize,
+    cells: Vec<bool>,
+    /// One number for each cell: red, green, blue and how solid it is, a byte each, as a canvas wants them.
+    pixels: Vec<u32>,
+}
+
+/// A world that stays as long as the page. JavaScript gets its address, and gives that back to the functions below.
+pub fn new_world(width: usize, height: usize, mut seed: u32) -> &'static mut World {
+    let mut cells = Vec::new();
+    for _ in 0..width * height {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        cells.push(seed >> 30 == 0);
+    }
+    let pixels = vec![0; width * height];
+    Box::leak(Box::new(World { width, height, cells, pixels }))
+}
+
+/// A cell lives on with two or three neighbours, and a new one starts where there are three. The edges meet.
+pub fn step(world: &mut World) {
+    let (width, height) = (world.width, world.height);
+    let mut next = Vec::with_capacity(world.cells.len());
+    for y in 0..height {
+        let rows = [(y + height - 1) % height, y, (y + 1) % height];
+        for x in 0..width {
+            let columns = [(x + width - 1) % width, x, (x + 1) % width];
+            let mut around = 0;
+            for row in rows {
+                for column in columns {
+                    if world.cells[row * width + column] {
+                        around += 1;
+                    }
+                }
+            }
+            // The cell itself was counted too.
+            next.push(around == 3 || (around == 4 && world.cells[y * width + x]));
+        }
+    }
+    world.cells = next;
+}
+
+/// Brings nine cells to life, around the place that was touched.
+pub fn touch(world: &mut World, x: usize, y: usize) {
+    for down in 0..3 {
+        for right in 0..3 {
+            let (x, y) = ((x + right) % world.width, (y + down) % world.height);
+            world.cells[y * world.width + x] = true;
+        }
+    }
+}
+
+/// Paints the cells, and says where the picture is. A dead cell fades away slowly.
+pub fn paint(world: &mut World) -> *const u32 {
+    for (pixel, is_alive) in world.pixels.iter_mut().zip(&world.cells) {
+        let green = (*pixel >> 8) & 255;
+        let green = if *is_alive { 255 } else { green * 7 / 8 };
+        *pixel = 0xFF00_0000 | (green / 2) << 16 | green << 8 | green / 4;
+    }
+    world.pixels.as_ptr()
+}

@@ -1,0 +1,324 @@
+-- The steps of the proof about `simd::frame`: what vectors of four floats do to the numbers that arrays hold.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.pose.specs.Lemmas.Source use child_at, entry, local_is, root_at, rotated, set_holds, skinned_at
+from Rattle.pose.specs.Plan use Arrays, Env, Term, eval, value
+from Rattle.pose.specs.Source use Holds, Reals, multiplied, stored
+from RattleIeee.Compare use lt
+from RattleIeee.Arithmetic use add, mul
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, binary32, canonicalize, down, fin, inf, nan, neg, up
+from RattleIeee.Round use round
+from RattleIntegers.Integer use pos
+from native.Bool use ltb
+from native.List use drop, get_elem?, get_or, length, length-drop, length-set, set, take
+from std.Bool use cond, false, true
+from std.List use List, [], foldl, map, zip_with, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.pose.specs.Pose as Pose
+
+-- A vector has these four numbers, where all NaNs are one.
+abbrev pub Row : List Float → Reals → Type 0
+Row v f = map canonicalize v ≡ f 0 ∷ f 1 ∷ f 2 ∷ f 3 ∷ []
+
+-- A row of a product.
+abbrev pub combined : (f g h k : Reals) (x y z v : Float) → Reals
+combined f g h k x y z v r =
+    add binary32
+      (add binary32 (add binary32 (mul binary32 (f r) x) (mul binary32 (g r) y)) (mul binary32 (h r) z))
+      (mul binary32 (k r) v)
+
+-- ---- Sums and products
+
+one_nan : (x y : Float) → mul binary32 (canonicalize x) (canonicalize y) ≡ mul binary32 x y
+one_nan x y = grind_qf
+
+one_nan_more : (x y : Float) → add binary32 (canonicalize x) (canonicalize y) ≡ add binary32 x y
+one_nan_more x y = grind_qf
+
+-- A sum starts from -0, which changes no number of the format.
+abbrev from : Float
+from = neg (of_int binary32 (pos 0))
+
+added_to_zero : (a d : ℕ)
+    → cond (ltb (0 * d) (a * 1)) (round binary32 false (a * 1 - 0 * d) (1 * d))
+        (round binary32 (ltb (a * 1) (0 * d)) (0 * d - a * 1) (1 * d))
+      ≡ round binary32 false a d
+added_to_zero zero d = let same : 1 * d ≡ d = omega in let none : 0 * d ≡ 0 = omega in rw (same, none) refl
+added_to_zero (suc a) d =
+    let same : 1 * d ≡ d = omega in let none : 0 * d ≡ 0 = omega in let all : suc a * 1 ≡ suc a = omega in
+    let positive : ltb 0 (suc a) ≡ true = grind in let whole : suc a - 0 ≡ suc a = omega in
+    rw (same, none, all, positive, whole) refl
+
+nothing_added : (x : Float) → add binary32 from x ≡ rounded binary32 x
+nothing_added (nan _ _ _) = refl
+nothing_added (inf _) = refl
+nothing_added (fin true m e) =
+    let same : 1 * down e ≡ down e = omega in let all : 0 * down e + m * up e * 1 ≡ m * up e = omega in
+    rw (same, all) refl
+nothing_added (fin false m e) = added_to_zero (m * up e) (down e)
+
+-- Lane by lane, NaNs may be taken as one first.
+products : (a b : List Float) → zip_with (mul binary32) a b ≡ zip_with (mul binary32) (map canonicalize a) (map canonicalize b)
+unfolding zip_with
+products [] [] = refl
+products [] (_ ∷ _) = refl
+products (_ ∷ _) [] = refl
+products (x ∷ a) (y ∷ b) = rw (← one_nan x y, ← products a b) refl
+
+sums : (a b : List Float) → zip_with (add binary32) a b ≡ zip_with (add binary32) (map canonicalize a) (map canonicalize b)
+unfolding zip_with
+sums [] [] = refl
+sums [] (_ ∷ _) = refl
+sums (_ ∷ _) [] = refl
+sums (x ∷ a) (y ∷ b) = rw (← one_nan_more x y, ← sums a b) refl
+
+pub times_row : (a b c : List Float) (f g : Reals)
+    → map canonicalize c ≡ zip_with (mul binary32) a b
+    → Row a f
+    → Row b g
+    → Row c λ r. mul binary32 (f r) (g r)
+unfolding zip_with
+times_row a b c f g is one two = is ∙ products a b ∙ rw (one, two) refl
+
+pub sum_row : (a b c : List Float) (f g : Reals)
+    → map canonicalize c ≡ zip_with (add binary32) a b
+    → Row a f
+    → Row b g
+    → Row c λ r. add binary32 (f r) (g r)
+unfolding zip_with
+sum_row a b c f g is one two = is ∙ sums a b ∙ rw (one, two) refl
+
+pub same_row : (v : List Float) (f g : Reals) → Row v f → f 0 ≡ g 0 → f 1 ≡ g 1 → f 2 ≡ g 2 → f 3 ≡ g 3 → Row v g
+same_row v f g is a b c d = is ∙ λ k. a k ∷ b k ∷ c k ∷ d k ∷ []
+
+folded : (v : List Float) (x : Float) → foldl (add binary32) x v ≡ foldl (add binary32) x (map canonicalize v)
+folded [] x = refl
+folded (y ∷ v) x =
+    let same : add binary32 x (canonicalize y) ≡ add binary32 x y = grind_qf in rw (same) (folded v (add binary32 x y))
+
+-- The sum of a vector whose first lane is a number of the format, so that rounding leaves it.
+pub summed : (v : List Float) (f : Reals) (d : Float)
+    → rounded binary32 (get_or v 0 d) ≡ canonicalize (get_or v 0 d)
+    → Row v f
+    → foldl (add binary32) from v ≡ add binary32 (add binary32 (add binary32 (f 0) (f 1)) (f 2)) (f 3)
+summed [] f d fine is = absurd (grind_qf is)
+summed (x ∷ v) f d fine is =
+    let first : canonicalize x ≡ f 0 = cc is in
+    let start : add binary32 from (f 0) ≡ f 0 =
+        ap (add binary32 from) (sym first) ∙ (let it : add binary32 from (canonicalize x) ≡ add binary32 from x = grind_qf in it)
+        ∙ nothing_added x ∙ fine ∙ first in
+    folded (x ∷ v) from ∙ rw (is, start) refl
+
+pub column_row : (m0 m1 m2 m3 x y z v p0 p1 p2 p3 a b c : List Float) (f g h k : Reals) (x' y' z' v' : Float)
+    → map canonicalize p0 ≡ zip_with (mul binary32) m0 x
+    → map canonicalize p1 ≡ zip_with (mul binary32) m1 y
+    → map canonicalize a ≡ zip_with (add binary32) p0 p1
+    → map canonicalize p2 ≡ zip_with (mul binary32) m2 z
+    → map canonicalize b ≡ zip_with (add binary32) a p2
+    → map canonicalize p3 ≡ zip_with (mul binary32) m3 v
+    → map canonicalize c ≡ zip_with (add binary32) b p3
+    → Row x (λ _. x') → Row y (λ _. y') → Row z (λ _. z') → Row v (λ _. v')
+    → Row m0 f → Row m1 g → Row m2 h → Row m3 k
+    → Row c (combined f g h k x' y' z' v')
+column_row m0 m1 m2 m3 x y z v p0 p1 p2 p3 a b c f g h k x' y' z' v' e0 e1 e2 e3 e4 e5 e6 hx hy hz hv h0 h1 h2 h3 =
+    let r0 = times_row m0 x p0 f (λ _. x') e0 h0 hx in
+    let r1 = times_row m1 y p1 g (λ _. y') e1 h1 hy in
+    let r2 = times_row m2 z p2 h (λ _. z') e3 h2 hz in
+    let r3 = times_row m3 v p3 k (λ _. v') e5 h3 hv in
+    let part : Reals → Float → Reals = λ f x r. mul binary32 (f r) x in
+    let some : Reals → Reals → Reals = λ f g r. add binary32 (f r) (g r) in
+    let first = sum_row p0 p1 a (part f x') (part g y') e2 r0 r1 in
+    let second = sum_row a p2 b (some (part f x') (part g y')) (part h z') e4 first r2 in
+    sum_row b p3 c (some (some (part f x') (part g y')) (part h z')) (part k v') e6 second r3
+
+-- One lane.
+pub row_get : (v : List Float) (f : Reals) (j : ℕ) (u : Float)
+    → Row v f
+    → j < 4
+    → get_elem? v j ≡ some u
+    → canonicalize u ≡ f j
+row_get v f j u is below found =
+    let there : get_elem? (f 0 ∷ f 1 ∷ f 2 ∷ f 3 ∷ []) j ≡ some (canonicalize u) =
+        ap (λ (l : List Float). get_elem? l j) (sym is) ∙ mapped v j u found in
+    lane j below there
+  where
+    mapped : (v : List Float) (j : ℕ) (u : Float) → get_elem? v j ≡ some u → get_elem? (map canonicalize v) j ≡ some (canonicalize u)
+    mapped [] j u found = absurd (grind_qf found)
+    mapped (x ∷ v) zero u found = let same : x ≡ u = cc found in ap (λ (x : Float). some (canonicalize x)) same
+    mapped (x ∷ v) (suc j) u found = mapped v j u found
+    lane : (j : ℕ) → j < 4 → get_elem? (f 0 ∷ f 1 ∷ f 2 ∷ f 3 ∷ []) j ≡ some (canonicalize u) → canonicalize u ≡ f j
+    lane zero _ there = cc there
+    lane (suc zero) _ there = cc there
+    lane (suc (suc zero)) _ there = cc there
+    lane (suc (suc (suc zero))) _ there = cc there
+    lane (suc (suc (suc (suc j)))) below there = absurd (omega below)
+
+-- ---- Loads and stores
+
+dropped : (l : List Float) (at j : ℕ) → get_elem? (drop at l) j ≡ get_elem? l (at + j)
+dropped l zero j = let same : 0 + j ≡ j = omega in rw (same) refl
+dropped [] (suc at) j = none_there (suc at + j)
+  where
+    none_there : (n : ℕ) → none ≡ get_elem? {A = Float} [] n
+    none_there n = refl
+dropped (x ∷ l) (suc at) j = let same : suc at + j ≡ suc (at + j) = omega in rw (same) (dropped l at j)
+
+pub loaded_row : (l v : List Float) (at : ℕ) (x : Reals)
+    → at + 4 ≤ length l
+    → v ≡ take 4 (drop at l)
+    → Holds l x
+    → Row v λ j. x (at + j)
+loaded_row l v at x fits is holds =
+    let long : 4 ≤ length (drop at l) = omega (length-drop at l, fits) in
+    rw (is) (first (drop at l) long λ j u found. holds (at + j) u (sym (dropped l at j) ∙ found))
+  where
+    first : (l : List Float) → 4 ≤ length l → Holds l (λ j. x (at + j)) → Row (take 4 l) λ j. x (at + j)
+    first (a ∷ b ∷ c ∷ d ∷ l) _ h = λ k. h 0 a refl k ∷ h 1 b refl k ∷ h 2 c refl k ∷ h 3 d refl k ∷ []
+    first [] long h = absurd (omega long)
+    first (_ ∷ []) long h = absurd (omega long)
+    first (_ ∷ _ ∷ []) long h = absurd (omega long)
+    first (_ ∷ _ ∷ _ ∷ []) long h = absurd (omega long)
+
+-- Four in a row are four single ones.
+one_by_one : (l : List Float) (at : ℕ) (a b c d : Float)
+    → at + 4 ≤ length l
+    → take at l ++ (a ∷ b ∷ c ∷ d ∷ drop 4 (drop at l))
+      ≡ set (set (set (set l at a) (at + 1) b) (at + 2) c) (at + 3) d
+one_by_one (_ ∷ _ ∷ _ ∷ _ ∷ l) zero a b c d fits = refl
+one_by_one [] at a b c d fits = absurd (omega fits)
+one_by_one (_ ∷ []) zero a b c d fits = absurd (omega fits)
+one_by_one (_ ∷ _ ∷ []) zero a b c d fits = absurd (omega fits)
+one_by_one (_ ∷ _ ∷ _ ∷ []) zero a b c d fits = absurd (omega fits)
+one_by_one (x ∷ l) (suc at) a b c d fits =
+    let e1 : suc at + 1 ≡ suc (at + 1) = omega in let e2 : suc at + 2 ≡ suc (at + 2) = omega in
+    let e3 : suc at + 3 ≡ suc (at + 3) = omega in rw (e1, e2, e3) (ap (x ∷◌) (one_by_one l at a b c d (omega fits)))
+
+pub stored_row : (l v new : List Float) (at : ℕ) (f x : Reals)
+    → at + 4 ≤ length l
+    → new ≡ take at l ++ (v ++ drop 4 (drop at l))
+    → Row v f
+    → Holds l x
+    → Holds new (stored 4 at f x)
+stored_row l (a ∷ b ∷ c ∷ d ∷ []) new at f x fits is row holds =
+    let start : at + 0 ≡ at = omega in
+    let one = set_holds l at a x (f 0) (omega fits) (cc row) holds in
+    let two = set_holds _ (at + 1) b _ (f 1) (omega (fits, length-set l at a)) (cc row) one in
+    let three = set_holds _ (at + 2) c _ (f 2) (omega (fits, length-set l at a, length-set (set l at a) (at + 1) b)) (cc row) two in
+    let four = set_holds _ (at + 3) d _ (f 3)
+        (omega (fits, length-set l at a, length-set (set l at a) (at + 1) b, length-set (set (set l at a) (at + 1) b) (at + 2) c)) (cc row) three in
+    rw (is, one_by_one l at a b c d fits, start) four
+stored_row l [] new at f x fits is row holds = absurd (grind_qf row)
+stored_row l (_ ∷ []) new at f x fits is row holds = absurd (grind_qf row)
+stored_row l (_ ∷ _ ∷ []) new at f x fits is row holds = absurd (grind_qf row)
+stored_row l (_ ∷ _ ∷ _ ∷ []) new at f x fits is row holds = absurd (grind_qf row)
+stored_row l (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) new at f x fits is row holds = absurd (grind_qf row)
+
+-- Four more behind the first m.
+pub four_more : (m at : ℕ) (f x : Reals) → stored 4 (at + m) (λ n. f (m + n)) (stored m at f x) ≡ stored (m + 4) at f x
+four_more m at f x =
+    let all : m + 4 ≡ suc (suc (suc (suc m))) = omega in
+    let e0 : at + m + 0 ≡ at + m = omega in let e1 : at + m + 1 ≡ at + suc m = omega in
+    let e2 : at + m + 2 ≡ at + suc (suc m) = omega in let e3 : at + m + 3 ≡ at + suc (suc (suc m)) = omega in
+    let n0 : m + 0 ≡ m = omega in let n1 : m + 1 ≡ suc m = omega in
+    let n2 : m + 2 ≡ suc (suc m) = omega in let n3 : m + 3 ≡ suc (suc (suc m)) = omega in
+    rw (all, e0, e1, e2, e3, n0, n1, n2, n3) refl
+
+pub fours : (l : List Float) (at : ℕ) (f x : Reals)
+    → Holds l (stored 4 (at + 12) (λ n. f (12 + n)) (stored 4 (at + 8) (λ n. f (8 + n))
+        (stored 4 (at + 4) (λ n. f (4 + n)) (stored 4 at f x))))
+    → Holds l (stored 16 at f x)
+fours l at f x holds =
+    let more : ℕ → Reals → Reals = λ m. stored 4 (at + m) λ n. f (m + n) in
+    subst (Holds l)
+      (ap (λ (z : Reals). more 12 (more 8 z)) (four_more 4 at f x) ∙ ap (more 12) (four_more 8 at f x)
+        ∙ four_more 12 at f x)
+      holds
+
+-- ---- One bone
+
+-- A comparison does not see a NaN's bits.
+pub below_zero : (d : Float) → lt (canonicalize d) (value 0) ≡ lt d (value 0)
+below_zero (nan _ _ _) = refl
+below_zero (inf _) = refl
+below_zero (fin _ _ _) = refl
+
+-- A column of a product of matrices. Its first factor is read from `x` in four rows.
+column_is : (k o : ℕ) (x g : Reals) (b0 b1 b2 b3 : Float)
+    → b0 ≡ g (k * 4) → b1 ≡ g (k * 4 + 1) → b2 ≡ g (k * 4 + 2) → b3 ≡ g (k * 4 + 3)
+    → (n : ℕ)
+    → n < 4
+    → combined (λ j. x (o + j)) (λ j. x (o + 4 + j)) (λ j. x (o + 8 + j)) (λ j. x (o + 12 + j)) b0 b1 b2 b3 n
+      ≡ multiplied (λ j. x (o + j)) g (k * 4 + n)
+column_is k o x g b0 b1 b2 b3 e0 e1 e2 e3 n below =
+    entry (λ j. x (o + j)) g k n _ _ _ _ _ _ _ _ below refl (ap x omega) (ap x omega) (ap x omega) e0 e1 e2 e3
+
+mod _ (env : Env) (y : Arrays) (e i : ℕ) (e_is : env.vars Pose.e ≡ e) (i_is : env.vars Pose.i ≡ i) where
+  abbrev V : Term → Float
+  V = eval env y
+
+  abbrev L : Reals
+  L n = V (get_or Pose.local n Pose.0·0)
+
+  pub child_row : (k up o : ℕ) (v : List Float) (b0 b1 b2 b3 : Float)
+      → env.wholes i ≡ up
+      → up < 50
+      → o ≡ (e * 50 + up) * 16
+      → Row v (combined (λ j. y Pose.w (o + j)) (λ j. y Pose.w (o + 4 + j)) (λ j. y Pose.w (o + 8 + j))
+          (λ j. y Pose.w (o + 12 + j)) b0 b1 b2 b3)
+      → b0 ≡ L (k * 4) → b1 ≡ L (k * 4 + 1) → b2 ≡ L (k * 4 + 2) → b3 ≡ L (k * 4 + 3)
+      → Row v λ n. V (Pose.world (k * 4 + n))
+  child_row k up o v b0 b1 b2 b3 up_is low o_is row e0 e1 e2 e3 =
+      let each : (n : ℕ) → n < 4 → _ ≡ V (Pose.world (k * 4 + n)) =
+          λ n below. column_is k o (y Pose.w) L b0 b1 b2 b3 e0 e1 e2 e3 n below
+            ∙ child_at env y e i e_is i_is up o (k * 4 + n) up_is low o_is in
+      same_row v
+        (combined (λ j. y Pose.w (o + j)) (λ j. y Pose.w (o + 4 + j)) (λ j. y Pose.w (o + 8 + j))
+          (λ j. y Pose.w (o + 12 + j)) b0 b1 b2 b3)
+        (λ n. V (Pose.world (k * 4 + n))) row (each 0 omega) (each 1 omega) (each 2 omega) (each 3 omega)
+
+  pub root_row : (k up : ℕ) (v : List Float) (b0 b1 b2 b3 : Float)
+      → env.wholes i ≡ up
+      → 50 ≤ up
+      → map canonicalize v ≡ b0 ∷ b1 ∷ b2 ∷ b3 ∷ []
+      → b0 ≡ L (k * 4 + 0) → b1 ≡ L (k * 4 + 1) → b2 ≡ L (k * 4 + 2) → b3 ≡ L (k * 4 + 3)
+      → Row v λ n. V (Pose.world (k * 4 + n))
+  root_row k up v b0 b1 b2 b3 up_is high row e0 e1 e2 e3 =
+      let each : (n : ℕ) → L (k * 4 + n) ≡ V (Pose.world (k * 4 + n)) =
+          λ n. root_at env y e i e_is i_is up (k * 4 + n) up_is high in
+      row ∙ λ j. (e0 ∙ each 0) j ∷ (e1 ∙ each 1) j ∷ (e2 ∙ each 2) j ∷ (e3 ∙ each 3) j ∷ []
+
+  pub skin_row : (k at f : ℕ) (v : List Float) (b0 b1 b2 b3 : Float)
+      → at ≡ (e * 50 + i) * 16
+      → f ≡ i * 16 + k * 4
+      → Row v (combined (λ j. y Pose.w (at + j)) (λ j. y Pose.w (at + 4 + j)) (λ j. y Pose.w (at + 8 + j))
+          (λ j. y Pose.w (at + 12 + j)) b0 b1 b2 b3)
+      → b0 ≡ y Pose.inv f → b1 ≡ y Pose.inv (f + 1) → b2 ≡ y Pose.inv (f + 2) → b3 ≡ y Pose.inv (f + 3)
+      → Row v λ n. V (Pose.skinned (k * 4 + n))
+  skin_row k at f v b0 b1 b2 b3 at_is f_is row e0 e1 e2 e3 =
+      let g : Reals = λ j. y Pose.inv (i * 16 + j) in
+      let to : (n m : ℕ) → n ≡ i * 16 + m → y Pose.inv n ≡ g m = λ n m same. ap (y Pose.inv) same in
+      let each : (n : ℕ) → n < 4 → _ ≡ V (Pose.skinned (k * 4 + n)) =
+          λ n below. column_is k at (y Pose.w) g b0 b1 b2 b3 (e0 ∙ to _ _ (omega f_is)) (e1 ∙ to _ _ (omega f_is))
+              (e2 ∙ to _ _ (omega f_is)) (e3 ∙ to _ _ (omega f_is)) n below
+            ∙ skinned_at env y e i e_is i_is at (i * 16) (k * 4 + n) at_is refl in
+      same_row v
+        (combined (λ j. y Pose.w (at + j)) (λ j. y Pose.w (at + 4 + j)) (λ j. y Pose.w (at + 8 + j))
+          (λ j. y Pose.w (at + 12 + j)) b0 b1 b2 b3)
+        (λ n. V (Pose.skinned (k * 4 + n))) row (each 0 omega) (each 1 omega) (each 2 omega) (each 3 omega)
+
+  -- The four columns of the bone's own matrix, one of its numbers at a time.
+  pub locals_are : (x u z r p0 p1 p2 : Float)
+      → x ≡ V (Pose.unit 0) → u ≡ V (Pose.unit 1) → z ≡ V (Pose.unit 2) → r ≡ V (Pose.unit 3)
+      → p0 ≡ V (Pose.third Pose.p 0) → p1 ≡ V (Pose.third Pose.p 1) → p2 ≡ V (Pose.third Pose.p 2)
+      → (j : ℕ)
+      → j < 16
+      → get_or (rotated x u z r p0 p1 p2) j (value 0) ≡ L j
+  locals_are x u z r p0 p1 p2 x_is u_is z_is r_is e0 e1 e2 j below =
+      there (rotated x u z r p0 p1 p2) j (local_is env y x u z r p0 p1 p2 x_is u_is z_is r_is e0 e1 e2 j below)
+    where
+      there : (l : List Float) (j : ℕ) {v : Float} → get_elem? l j ≡ some v → get_or l j (value 0) ≡ v
+      there [] j found = absurd (grind_qf found)
+      there (_ ∷ _) zero found = cc found
+      there (_ ∷ l) (suc j) found = there l j found
